@@ -14,7 +14,7 @@ import { fullReason } from "./cold.ts";
  */
 
 /** Lines of one agent working at the same time; more wait their turn. */
-export const MAX_LINES = 3;
+export const MAX_LINES = 50;
 
 export interface LineDeps {
   readonly store: Store;
