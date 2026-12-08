@@ -1274,6 +1274,7 @@ describe("admin API (console)", () => {
       "wechat",
       "wecom",
       "feishu",
+      "dingtalk-personal",
       "dingtalk",
       "qq",
       "slack",
