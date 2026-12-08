@@ -1,4 +1,6 @@
-# Mingle
+# Mingle Ding
+
+> 基于开源项目 [Mingle](https://github.com/earayu/Mingle)（MIT 协议）打造的钉钉增强版。同时支持**钉钉机器人**和**钉钉个人号（DWS，带「通过 AI 发送」角标）**、可配监听模式与时长（实时长连接 / 1分 / 5分 / 15分 / 30分 / 1小时）、程序级外发安全护栏（全局禁发黑名单连坐 fail-closed、外发禁词、假 `@` 拦截、草稿审核队列）、脱敏规则模板导入导出，以及面向研发 / 产品 / 交付 / 客服的开箱模板。快速上手见 [同事 5 分钟上手指南](docs/team-onboarding-zh.md)。
 
 [English](README.md) · 中文 · [官网](https://mingle.build/zh/) · [▶ 40 秒宣传片（4K）](https://youtu.be/TCwlEv-u7oY)
 

@@ -1,4 +1,6 @@
-# Mingle
+# Mingle Ding
+
+> A DingTalk-enhanced fork of [Mingle](https://github.com/earayu/Mingle) (MIT). Adds a **DingTalk Personal (DWS)** channel alongside the DingTalk Bot channel, configurable listening cadence (`stream` / `1m` / `5m` / `15m` / `30m` / `1h`), code-enforced outbound safety guardrails (global blacklist cascading with fail-closed member verification, banned words, plain-`@` guard, and draft approval queue), sanitized rule preset JSON export/import, and out-of-the-box role templates for Engineering, Product, Delivery, and Support teams. See [Team Onboarding Guide (中文)](docs/team-onboarding-zh.md).
 
 English · [中文](README_CN.md) · [mingle.build](https://mingle.build) · [▶ 40s Film (4K)](https://youtu.be/iuBNwl8VhCc)
 
