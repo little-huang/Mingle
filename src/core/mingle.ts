@@ -66,6 +66,7 @@ import {
 } from "./check.ts";
 import { coldRebuildFor } from "./cold.ts";
 import { diagnosisPrompt } from "./diagnose.ts";
+import { type DingRulesConfig, isAckMessage, isStaleMessage, isWithinWorkHours } from "./ding-rules.ts";
 import { checkEnvName, checkEnvValue, decodeEnvValue, encodeEnvValue, envRef } from "./env.ts";
 import { MingleError, notFound } from "./errors.ts";
 import { formatHeard, formatReminder, formatUnmuted, renderMessage } from "./format.ts";
@@ -1957,6 +1958,24 @@ export class Mingle {
     if (original.body !== inbound.text) this.store.editInbound(original.id, inbound.text);
   }
 
+  /** Save Mingle Ding rules for an agent and push live listen-cadence changes to active adapters. */
+  updateDingConfig(agentId: string, patch: unknown): DingRulesConfig {
+    this.agent(agentId);
+    const next = this.store.setDingConfig(agentId, patch);
+    for (const conn of this.store.connections(agentId)) {
+      const live = this.live.get(conn.id) as
+        | (ChannelConnection & {
+            updateListenConfig?: (c: { mode: "stream" | "poll"; pollIntervalMs: number }) => void;
+          })
+        | undefined;
+      live?.updateListenConfig?.({
+        mode: next.listen.mode,
+        pollIntervalMs: next.listen.intervalMinutes * 60_000,
+      });
+    }
+    return next;
+  }
+
   /** One inbound message from a chat app (docs/spec.md 4.2, 4.3, 7.1). */
   receive(connectionId: string, inbound: InboundMessage): void {
     const connection = this.store.connection(connectionId);
@@ -1983,6 +2002,8 @@ export class Mingle {
       parentId: parent?.id,
       ...(inbound.chat.kind === "dm" ? { peerId: inbound.sender.id } : {}),
     });
+    // Excluded chats are never read or acted on.
+    if (this.store.chatOutboundPolicy(chat.id) === "exclude") return;
     let contact = this.store.touchContact(connectionId, inbound.sender.id, inbound.sender.name);
     if (!connection.ownerId && chat.kind === "dm" && !knownBot && this.claim(connection, chat, contact, inbound))
       return;
@@ -1992,6 +2013,22 @@ export class Mingle {
     if (knownBot && !owner && !contact.isBot) contact = this.store.setContactBot(contact.id, true) ?? contact;
     // The owner is a person, whatever was marked.
     const bot = !owner && contact.isBot;
+    const { config: dingCfg, explicit: hasDingCfg } = this.store.dingConfig(connection.agentId);
+    const applyDingRules = hasDingCfg || (connection.platform as string) === "dingtalk-personal";
+    // Advance any active reply watch in this chat when another human replies.
+    if (!owner && !bot && applyDingRules) {
+      const watches = this.store
+        .replyWatches(connection.agentId, "watching")
+        .filter((w) => w.chatId === chat.id && (!w.targetPlatformId || w.targetPlatformId === inbound.sender.id));
+      const ackOnly = isAckMessage(inbound.text, dingCfg.noise.ackWords);
+      for (const w of watches) {
+        if (ackOnly && !w.ackCompletes) {
+          this.store.updateReplyWatch(w.id, { lastActivityAt: inbound.sentAt, backoffIndex: 0 });
+        } else {
+          this.store.updateReplyWatch(w.id, { status: "replied", lastActivityAt: inbound.sentAt });
+        }
+      }
+    }
     // A reply in a thread to a message in the chat it hangs off (a Feishu thread under the group's
     // message, docs/spec.md 4.13): the message it quotes is in the parent chat.
     const quoted = inbound.replyTo
@@ -1999,21 +2036,31 @@ export class Mingle {
         (parent ? this.store.messageByPlatformId(parent.id, inbound.replyTo) : undefined))
       : undefined;
     const replyTo = quoted?.id ?? null;
+    const atAllHit = applyDingRules && dingCfg.triggers.atAll && /@所有人|@all\b/i.test(inbound.text);
+    const noiseSuppressed =
+      applyDingRules &&
+      !owner &&
+      ((dingCfg.noise.ignoreAcks && isAckMessage(inbound.text, dingCfg.noise.ackWords)) ||
+        isStaleMessage(inbound.sentAt, Date.now(), dingCfg.noise.staleHours) ||
+        (dingCfg.listen.workHoursOnly &&
+          !isWithinWorkHours(new Date(), dingCfg.listen.workDays, dingCfg.listen.workWindows)));
     // A message from before the bot joined is the group's past: kept for reading, never answered.
-    const decision = inbound.earlier
-      ? "background"
-      : trigger({
-          dm: chat.kind === "dm",
-          bot,
-          // A reply to something the agent said is addressed to it, even where the platform does not say so;
-          // so is what people say next in a thread that is one conversation, once the agent spoke there.
-          addressed:
-            inbound.addressedToBot ||
-            quoted?.direction === "out" ||
-            (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined),
-          mentioned: inbound.mentioned ?? (chat.kind !== "dm" && inbound.addressedToBot),
-          hops: this.botHops.hops(chat.id),
-        });
+    const decision =
+      inbound.earlier || noiseSuppressed
+        ? "background"
+        : trigger({
+            dm: chat.kind === "dm" && (!applyDingRules || dingCfg.triggers.directMessage),
+            bot,
+            // A reply to something the agent said is addressed to it, even where the platform does not say so;
+            // so is what people say next in a thread that is one conversation, once the agent spoke there.
+            addressed:
+              (inbound.addressedToBot && (!applyDingRules || dingCfg.triggers.atMe || dingCfg.triggers.quoteMe)) ||
+              atAllHit ||
+              quoted?.direction === "out" ||
+              (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined),
+            mentioned: inbound.mentioned ?? (chat.kind !== "dm" && inbound.addressedToBot),
+            hops: this.botHops.hops(chat.id),
+          });
     const triggers = decision === "wake";
     // Who may put the agent to work (docs/spec.md 4.7). Only a trigger needs letting in: background
     // is stored as it always was.

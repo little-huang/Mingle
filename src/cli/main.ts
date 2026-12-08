@@ -251,7 +251,8 @@ function time(ms: number | null): string {
 
 interface SendReport {
   messages: { id: string }[];
-  state: "sent" | "uncertain";
+  state: "sent" | "uncertain" | "draft";
+  draftId?: string;
   degraded: string[];
   mentioned?: { contact: string; name: string }[];
   unmatched?: string[];
@@ -262,7 +263,9 @@ function sendText(report: SendReport): string {
   const lines = [
     report.state === "sent"
       ? `sent ${ids}`
-      : `uncertain ${ids}: the chat app did not confirm; check with "mingle message read" before resending`,
+      : report.state === "draft"
+        ? `draft ${report.draftId ?? ""}: saved for owner approval in Mingle Ding console; do not resend`
+        : `uncertain ${ids}: the chat app did not confirm; check with "mingle message read" before resending`,
   ];
   const notes: Record<string, string> = {
     quote_dropped: "this chat app does not support quoting; sent as a plain message",

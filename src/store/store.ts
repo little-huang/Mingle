@@ -1,9 +1,17 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type { ChatKind, Platform } from "../channels/channel.ts";
+import {
+  type DingRulesConfig,
+  defaultDingRulesConfig,
+  type FollowUpUrgency,
+  normalizeDingRulesConfig,
+  type OutboundPolicyMode,
+} from "../core/ding-rules.ts";
 import type { HearTier } from "../core/hearing.ts";
 import { shortId } from "../core/ids.ts";
 import { INBOUND, type InboundEvent } from "../core/inbound.ts";
+import type { BlockedSendContact } from "../core/safety.ts";
 import { searchTerms } from "../core/terms.ts";
 import { defaultProxySettings, type ProxyMode, type ProxySettings } from "../platform/proxy.ts";
 
@@ -21,6 +29,48 @@ export type InboundState =
   | "held";
 export type OutboundState = "pending" | "sent" | "failed" | "uncertain";
 export type TaskStatus = "todo" | "in_progress" | "done" | "closed";
+export type DraftStatus = "pending" | "sent" | "discarded";
+export type ReplyWatchStatus = "watching" | "replied" | "chased_max" | "completed" | "cancelled";
+
+export interface OutboundDraft {
+  readonly id: string;
+  readonly agentId: string;
+  readonly chatId: string;
+  readonly chatName: string | null;
+  readonly chatKind: ChatKind;
+  readonly platform: Platform;
+  readonly replyTo: string | null;
+  readonly body: string;
+  readonly files: readonly string[];
+  readonly lineTaskId: string | null;
+  readonly inThread: { readonly title: string } | null;
+  readonly inChat: boolean;
+  readonly status: DraftStatus;
+  readonly sentMessageId: string | null;
+  readonly createdAt: number;
+  readonly resolvedAt: number | null;
+}
+
+export interface ReplyWatch {
+  readonly id: string;
+  readonly agentId: string;
+  readonly chatId: string;
+  readonly chatName: string | null;
+  readonly targetPlatformId: string | null;
+  readonly targetName: string | null;
+  readonly sentMessageId: string | null;
+  readonly summary: string;
+  readonly urgency: FollowUpUrgency;
+  readonly ackCompletes: boolean;
+  readonly status: ReplyWatchStatus;
+  readonly chaseCount: number;
+  readonly maxChases: number;
+  readonly lastActivityAt: number;
+  readonly nextCheckAt: number;
+  readonly backoffIndex: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
 
 export interface Agent {
   id: string;
@@ -2069,6 +2119,332 @@ export class Store {
       .run(input.mode, input.url, input.hasAuth ? 1 : 0, input.bypass, input.passToHarness ? 1 : 0, now);
     return this.proxySettings();
   }
+
+  // --------------------------------------------------- Mingle Ding rules, safety & drafts
+
+  /** Configurable DingTalk listening, safety, and follow-up rules for one agent. */
+  dingConfig(agentId: string): { readonly config: DingRulesConfig; readonly explicit: boolean } {
+    const row = this.stmt("SELECT config_json FROM agent_ding_config WHERE agent_id = ?").get(agentId) as
+      | Row
+      | undefined;
+    if (!row || typeof row.config_json !== "string") {
+      return { config: defaultDingRulesConfig(), explicit: false };
+    }
+    try {
+      return { config: normalizeDingRulesConfig(JSON.parse(row.config_json)), explicit: true };
+    } catch {
+      return { config: defaultDingRulesConfig(), explicit: false };
+    }
+  }
+
+  setDingConfig(agentId: string, patch: unknown): DingRulesConfig {
+    const current = this.dingConfig(agentId).config;
+    const next = normalizeDingRulesConfig(patch, current);
+    const now = Date.now();
+    this.stmt(
+      `INSERT INTO agent_ding_config (agent_id, config_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
+    ).run(agentId, JSON.stringify(next), now);
+    return next;
+  }
+
+  chatOutboundPolicy(chatId: string): OutboundPolicyMode | null {
+    const row = this.stmt("SELECT mode FROM chat_outbound_policy WHERE chat_id = ?").get(chatId) as Row | undefined;
+    const m = row?.mode;
+    return m === "auto" || m === "draft" || m === "nosend" || m === "exclude" ? m : null;
+  }
+
+  chatOutboundPolicies(agentId: string): Record<string, OutboundPolicyMode> {
+    const rows = this.stmt(
+      `SELECT p.chat_id, p.mode
+       FROM chat_outbound_policy p
+       JOIN chats c ON c.id = p.chat_id
+       JOIN connections cn ON cn.id = c.connection_id
+       WHERE cn.agent_id = ?`,
+    ).all(agentId) as Row[];
+    const out: Record<string, OutboundPolicyMode> = {};
+    for (const r of rows) {
+      const m = r.mode;
+      if (m === "auto" || m === "draft" || m === "nosend" || m === "exclude") {
+        out[String(r.chat_id)] = m;
+      }
+    }
+    return out;
+  }
+
+  setChatOutboundPolicy(chatId: string, mode: OutboundPolicyMode): OutboundPolicyMode {
+    const now = Date.now();
+    this.stmt(
+      `INSERT INTO chat_outbound_policy (chat_id, mode, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(chat_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at`,
+    ).run(chatId, mode, now);
+    return mode;
+  }
+
+  blockedSendContacts(agentId: string): BlockedSendContact[] {
+    const rows = this.stmt("SELECT * FROM blocked_send_contacts WHERE agent_id = ? ORDER BY created_at DESC").all(
+      agentId,
+    ) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      agentId: String(r.agent_id),
+      platformId: str(r.platform_id),
+      name: String(r.name),
+      aliases: aliases(r.aliases_json),
+      reason: str(r.reason),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  addBlockedSendContact(input: {
+    readonly agentId: string;
+    readonly name: string;
+    readonly platformId?: string | null;
+    readonly aliases?: readonly string[];
+    readonly reason?: string | null;
+  }): BlockedSendContact {
+    const id = shortId("b");
+    const now = Date.now();
+    const name = input.name.trim();
+    const platformId = input.platformId?.trim() || null;
+    const aliasList = [...new Set((input.aliases ?? []).map((a) => a.trim()).filter(Boolean))];
+    const reason = input.reason?.trim() || null;
+    this.stmt(
+      `INSERT INTO blocked_send_contacts (id, agent_id, platform_id, name, aliases_json, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, input.agentId, platformId, name, JSON.stringify(aliasList), reason, now);
+    return {
+      id,
+      agentId: input.agentId,
+      platformId,
+      name,
+      aliases: aliasList,
+      reason,
+      createdAt: now,
+    };
+  }
+
+  removeBlockedSendContact(agentId: string, id: string): boolean {
+    const result = this.stmt("DELETE FROM blocked_send_contacts WHERE agent_id = ? AND id = ?").run(agentId, id);
+    return Number(result.changes) > 0;
+  }
+
+  insertDraft(input: {
+    readonly agentId: string;
+    readonly chatId: string;
+    readonly replyTo?: string | null;
+    readonly body: string;
+    readonly files?: readonly string[];
+    readonly lineTaskId?: string | null;
+    readonly inThread?: { readonly title: string } | null;
+    readonly inChat?: boolean;
+  }): OutboundDraft {
+    const id = shortId("d");
+    const now = Date.now();
+    this.stmt(
+      `INSERT INTO outbound_drafts
+       (id, agent_id, chat_id, reply_to, body, files_json, line_task_id, in_thread_json, in_chat, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+    ).run(
+      id,
+      input.agentId,
+      input.chatId,
+      input.replyTo ?? null,
+      input.body,
+      JSON.stringify(input.files ?? []),
+      input.lineTaskId ?? null,
+      input.inThread ? JSON.stringify(input.inThread) : null,
+      input.inChat ? 1 : 0,
+      now,
+    );
+    return this.draft(id) as OutboundDraft;
+  }
+
+  draft(id: string): OutboundDraft | undefined {
+    const row = this.stmt(
+      `SELECT d.*, c.name AS chat_name, c.kind AS chat_kind, cn.platform AS platform
+       FROM outbound_drafts d
+       JOIN chats c ON c.id = d.chat_id
+       JOIN connections cn ON cn.id = c.connection_id
+       WHERE d.id = ?`,
+    ).get(id) as Row | undefined;
+    return row ? toDraft(row) : undefined;
+  }
+
+  drafts(agentId: string, status?: DraftStatus): OutboundDraft[] {
+    const sql = status
+      ? `SELECT d.*, c.name AS chat_name, c.kind AS chat_kind, cn.platform AS platform
+         FROM outbound_drafts d
+         JOIN chats c ON c.id = d.chat_id
+         JOIN connections cn ON cn.id = c.connection_id
+         WHERE d.agent_id = ? AND d.status = ?
+         ORDER BY d.created_at DESC LIMIT 100`
+      : `SELECT d.*, c.name AS chat_name, c.kind AS chat_kind, cn.platform AS platform
+         FROM outbound_drafts d
+         JOIN chats c ON c.id = d.chat_id
+         JOIN connections cn ON cn.id = c.connection_id
+         WHERE d.agent_id = ?
+         ORDER BY CASE WHEN d.status = 'pending' THEN 0 ELSE 1 END, d.created_at DESC LIMIT 100`;
+    const rows = (status ? this.stmt(sql).all(agentId, status) : this.stmt(sql).all(agentId)) as Row[];
+    return rows.map(toDraft);
+  }
+
+  pendingDraftCount(agentId: string): number {
+    const row = this.stmt("SELECT COUNT(*) AS n FROM outbound_drafts WHERE agent_id = ? AND status = 'pending'").get(
+      agentId,
+    ) as Row | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  resolveDraft(id: string, status: "sent" | "discarded", sentMessageId?: string | null, editedBody?: string): boolean {
+    const now = Date.now();
+    const result =
+      editedBody !== undefined
+        ? this.stmt(
+            `UPDATE outbound_drafts
+             SET status = ?, sent_message_id = ?, body = ?, resolved_at = ?
+             WHERE id = ? AND status = 'pending'`,
+          ).run(status, sentMessageId ?? null, editedBody, now, id)
+        : this.stmt(
+            `UPDATE outbound_drafts
+             SET status = ?, sent_message_id = ?, resolved_at = ?
+             WHERE id = ? AND status = 'pending'`,
+          ).run(status, sentMessageId ?? null, now, id);
+    return Number(result.changes) > 0;
+  }
+
+  replyWatches(agentId: string, status?: ReplyWatchStatus): ReplyWatch[] {
+    const sql = status
+      ? `SELECT w.*, c.name AS chat_name
+         FROM reply_watches w
+         JOIN chats c ON c.id = w.chat_id
+         WHERE w.agent_id = ? AND w.status = ?
+         ORDER BY w.updated_at DESC LIMIT 100`
+      : `SELECT w.*, c.name AS chat_name
+         FROM reply_watches w
+         JOIN chats c ON c.id = w.chat_id
+         WHERE w.agent_id = ?
+         ORDER BY CASE WHEN w.status = 'watching' THEN 0 ELSE 1 END, w.updated_at DESC LIMIT 100`;
+    const rows = (status ? this.stmt(sql).all(agentId, status) : this.stmt(sql).all(agentId)) as Row[];
+    return rows.map(toReplyWatch);
+  }
+
+  dueReplyWatches(nowMs: number): ReplyWatch[] {
+    const rows = this.stmt(
+      `SELECT w.*, c.name AS chat_name
+       FROM reply_watches w
+       JOIN chats c ON c.id = w.chat_id
+       WHERE w.status = 'watching' AND w.next_check_at <= ?
+       ORDER BY w.next_check_at ASC LIMIT 50`,
+    ).all(nowMs) as Row[];
+    return rows.map(toReplyWatch);
+  }
+
+  /** Merge into an existing active watch for the same chat & target person, or create one. */
+  upsertReplyWatch(input: {
+    readonly agentId: string;
+    readonly chatId: string;
+    readonly targetPlatformId?: string | null;
+    readonly targetName?: string | null;
+    readonly sentMessageId?: string | null;
+    readonly summary: string;
+    readonly urgency: FollowUpUrgency;
+    readonly ackCompletes: boolean;
+    readonly maxChases: number;
+    readonly nextCheckAt: number;
+  }): ReplyWatch {
+    const now = Date.now();
+    const existing = this.stmt(
+      `SELECT w.*, c.name AS chat_name
+       FROM reply_watches w
+       JOIN chats c ON c.id = w.chat_id
+       WHERE w.agent_id = ? AND w.chat_id = ? AND w.status = 'watching'
+         AND COALESCE(w.target_platform_id, '') = COALESCE(?, '')
+       LIMIT 1`,
+    ).get(input.agentId, input.chatId, input.targetPlatformId ?? null) as Row | undefined;
+    if (existing) {
+      const mergedSummary = existing.summary
+        ? `${String(existing.summary)}\n${input.summary}`.slice(-500)
+        : input.summary;
+      this.stmt(
+        `UPDATE reply_watches
+         SET sent_message_id = COALESCE(?, sent_message_id),
+             summary = ?,
+             last_activity_at = ?,
+             next_check_at = ?,
+             backoff_index = 0,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(input.sentMessageId ?? null, mergedSummary, now, input.nextCheckAt, now, String(existing.id));
+      return this.replyWatch(String(existing.id)) as ReplyWatch;
+    }
+    const id = shortId("w");
+    this.stmt(
+      `INSERT INTO reply_watches
+       (id, agent_id, chat_id, target_platform_id, target_name, sent_message_id, summary, urgency, ack_completes,
+        status, chase_count, max_chases, last_activity_at, next_check_at, backoff_index, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', 0, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      id,
+      input.agentId,
+      input.chatId,
+      input.targetPlatformId ?? null,
+      input.targetName ?? null,
+      input.sentMessageId ?? null,
+      input.summary.slice(0, 500),
+      input.urgency,
+      input.ackCompletes ? 1 : 0,
+      input.maxChases,
+      now,
+      input.nextCheckAt,
+      now,
+      now,
+    );
+    return this.replyWatch(id) as ReplyWatch;
+  }
+
+  replyWatch(id: string): ReplyWatch | undefined {
+    const row = this.stmt(
+      `SELECT w.*, c.name AS chat_name
+       FROM reply_watches w
+       JOIN chats c ON c.id = w.chat_id
+       WHERE w.id = ?`,
+    ).get(id) as Row | undefined;
+    return row ? toReplyWatch(row) : undefined;
+  }
+
+  updateReplyWatch(
+    id: string,
+    patch: {
+      readonly status?: ReplyWatchStatus;
+      readonly chaseCount?: number;
+      readonly lastActivityAt?: number;
+      readonly nextCheckAt?: number;
+      readonly backoffIndex?: number;
+      readonly urgency?: FollowUpUrgency;
+    },
+  ): ReplyWatch | undefined {
+    const cur = this.replyWatch(id);
+    if (!cur) return undefined;
+    const now = Date.now();
+    this.stmt(
+      `UPDATE reply_watches
+       SET status = ?, chase_count = ?, last_activity_at = ?, next_check_at = ?, backoff_index = ?, urgency = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      patch.status ?? cur.status,
+      patch.chaseCount ?? cur.chaseCount,
+      patch.lastActivityAt ?? cur.lastActivityAt,
+      patch.nextCheckAt ?? cur.nextCheckAt,
+      patch.backoffIndex ?? cur.backoffIndex,
+      patch.urgency ?? cur.urgency,
+      now,
+      id,
+    );
+    return this.replyWatch(id);
+  }
 }
 
 const str = (v: SQLInputValue | undefined): string | null => (v === null || v === undefined ? null : String(v));
@@ -2246,6 +2622,62 @@ function toReminder(r: Row): Reminder {
             until: r.check_until === null || r.check_until === undefined ? null : Number(r.check_until),
           }
         : null,
+  };
+}
+
+function toDraft(r: Row): OutboundDraft {
+  let files: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(String(r.files_json ?? "[]"));
+    if (Array.isArray(parsed)) files = parsed.filter((f): f is string => typeof f === "string");
+  } catch {}
+  let inThread: { readonly title: string } | null = null;
+  if (typeof r.in_thread_json === "string") {
+    try {
+      const parsed = JSON.parse(r.in_thread_json) as { title?: unknown };
+      if (typeof parsed?.title === "string") inThread = { title: parsed.title };
+    } catch {}
+  }
+  return {
+    id: String(r.id),
+    agentId: String(r.agent_id),
+    chatId: String(r.chat_id),
+    chatName: str(r.chat_name),
+    chatKind: String(r.chat_kind) as ChatKind,
+    platform: String(r.platform) as Platform,
+    replyTo: str(r.reply_to),
+    body: String(r.body),
+    files,
+    lineTaskId: str(r.line_task_id),
+    inThread,
+    inChat: Number(r.in_chat ?? 0) === 1,
+    status: String(r.status) as DraftStatus,
+    sentMessageId: str(r.sent_message_id),
+    createdAt: Number(r.created_at),
+    resolvedAt: r.resolved_at == null ? null : Number(r.resolved_at),
+  };
+}
+
+function toReplyWatch(r: Row): ReplyWatch {
+  return {
+    id: String(r.id),
+    agentId: String(r.agent_id),
+    chatId: String(r.chat_id),
+    chatName: str(r.chat_name),
+    targetPlatformId: str(r.target_platform_id),
+    targetName: str(r.target_name),
+    sentMessageId: str(r.sent_message_id),
+    summary: String(r.summary),
+    urgency: String(r.urgency) as FollowUpUrgency,
+    ackCompletes: Number(r.ack_completes ?? 0) === 1,
+    status: String(r.status) as ReplyWatchStatus,
+    chaseCount: Number(r.chase_count ?? 0),
+    maxChases: Number(r.max_chases ?? 2),
+    lastActivityAt: Number(r.last_activity_at),
+    nextCheckAt: Number(r.next_check_at),
+    backoffIndex: Number(r.backoff_index ?? 0),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
   };
 }
 

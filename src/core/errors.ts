@@ -13,7 +13,18 @@ export class MingleError extends Error {
 }
 
 export const notFound = (
-  what: "message" | "chat" | "file" | "task" | "reminder" | "agent" | "connection" | "contact",
+  what:
+    | "message"
+    | "chat"
+    | "file"
+    | "task"
+    | "reminder"
+    | "agent"
+    | "connection"
+    | "contact"
+    | "draft"
+    | "blocked_contact"
+    | "reply_watch",
   id: string,
 ) => {
   const list: Record<typeof what, string> = {
@@ -25,6 +36,9 @@ export const notFound = (
     agent: `no agent ${id}. Run "mingle agent list"`,
     contact: `no contact ${id}. Contact IDs appear in message headers as user=<id>; run "mingle contact list"`,
     connection: `no connection ${id}. "mingle status" shows connection IDs in brackets`,
+    draft: `no draft ${id}`,
+    blocked_contact: `no blocked contact ${id}`,
+    reply_watch: `no reply watch ${id}`,
   };
   return new MingleError(`${what}_not_found`, list[what], 404);
 };

@@ -1723,6 +1723,117 @@ export function createApi(mingle: Mingle): Hono<Env> {
     return c.json(await mingle.testProxy(body));
   });
 
+  // ------------------------------------------------ Mingle Ding rules, safety, drafts & reply-watch
+
+  app.get("/v1/admin/agents/:id/ding-config", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    return c.json(store.dingConfig(agent.id));
+  });
+
+  app.put("/v1/admin/agents/:id/ding-config", async (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const body = await c.req.json<unknown>().catch(() => ({}));
+    return c.json({ config: mingle.updateDingConfig(agent.id, body), explicit: true });
+  });
+
+  app.get("/v1/admin/agents/:id/safety", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    return c.json({
+      policies: store.chatOutboundPolicies(agent.id),
+      blocked: store.blockedSendContacts(agent.id),
+      pendingDrafts: store.pendingDraftCount(agent.id),
+    });
+  });
+
+  app.put("/v1/admin/agents/:id/chats/:chatId/outbound-policy", async (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const chat = store.agentChat(agent.id, c.req.param("chatId"));
+    if (!chat) throw notFound("chat", c.req.param("chatId"));
+    const body = objectBody(await c.req.json<unknown>().catch(() => ({})));
+    const mode = body.mode;
+    if (mode !== "auto" && mode !== "draft" && mode !== "nosend" && mode !== "exclude") {
+      throw new MingleError("policy_invalid", 'mode must be "auto", "draft", "nosend", or "exclude"', 400);
+    }
+    store.setChatOutboundPolicy(chat.id, mode);
+    return c.json({ chatId: chat.id, mode });
+  });
+
+  app.post("/v1/admin/agents/:id/blocked-contacts", async (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const body = objectBody(await c.req.json<unknown>().catch(() => ({})));
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) throw new MingleError("name_required", "pass a contact name to block", 400);
+    const aliases = Array.isArray(body.aliases) ? body.aliases.filter((a): a is string => typeof a === "string") : [];
+    const entry = store.addBlockedSendContact({
+      agentId: agent.id,
+      name,
+      platformId: typeof body.platformId === "string" ? body.platformId : null,
+      aliases,
+      reason: typeof body.reason === "string" ? body.reason : null,
+    });
+    return c.json(entry, 201);
+  });
+
+  app.delete("/v1/admin/agents/:id/blocked-contacts/:blockId", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const removed = store.removeBlockedSendContact(agent.id, c.req.param("blockId"));
+    if (!removed) throw notFound("blocked_contact", c.req.param("blockId"));
+    return c.json({ ok: true });
+  });
+
+  app.get("/v1/admin/agents/:id/drafts", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const status = c.req.query("status");
+    const valid = status === "pending" || status === "sent" || status === "discarded" ? status : undefined;
+    return c.json({ drafts: store.drafts(agent.id, valid), pending: store.pendingDraftCount(agent.id) });
+  });
+
+  app.post("/v1/admin/agents/:id/drafts/:draftId/approve", async (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const body = objectBody(await c.req.json<unknown>().catch(() => ({})));
+    const editedBody = typeof body.body === "string" ? body.body : undefined;
+    const result = await mingle.outbox.approveDraft(agent.id, c.req.param("draftId"), editedBody);
+    if (body.setChatAuto === true) {
+      store.setChatOutboundPolicy(result.draft.chatId, "auto");
+    }
+    return c.json(result);
+  });
+
+  app.post("/v1/admin/agents/:id/drafts/:draftId/discard", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    return c.json({ draft: mingle.outbox.discardDraft(agent.id, c.req.param("draftId")) });
+  });
+
+  app.get("/v1/admin/agents/:id/reply-watches", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    return c.json({ watches: store.replyWatches(agent.id) });
+  });
+
+  app.patch("/v1/admin/agents/:id/reply-watches/:watchId", async (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const watch = store.replyWatch(c.req.param("watchId"));
+    if (!watch || watch.agentId !== agent.id) throw notFound("reply_watch", c.req.param("watchId"));
+    const body = objectBody(await c.req.json<unknown>().catch(() => ({})));
+    const status =
+      body.status === "watching" ||
+      body.status === "replied" ||
+      body.status === "chased_max" ||
+      body.status === "completed" ||
+      body.status === "cancelled"
+        ? body.status
+        : undefined;
+    const urgency =
+      body.urgency === "off" || body.urgency === "urgent" || body.urgency === "normal" || body.urgency === "low"
+        ? body.urgency
+        : undefined;
+    return c.json({
+      watch: store.updateReplyWatch(watch.id, {
+        ...(status ? { status } : {}),
+        ...(urgency ? { urgency } : {}),
+      }),
+    });
+  });
+
   return app;
 }
 

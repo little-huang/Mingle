@@ -1,10 +1,12 @@
 import { statSync } from "node:fs";
 import { basename } from "node:path";
-import type { ChannelConnection, ChatRef, Degradation, SendResult } from "../channels/channel.ts";
+import type { ChannelConnection, ChatRef, Degradation, Sender, SendResult } from "../channels/channel.ts";
 import { codeRanges, type Mention, mentionSpots } from "../channels/mention.ts";
-import type { Contact, Message, Store } from "../store/store.ts";
+import type { Contact, Message, OutboundDraft, Store } from "../store/store.ts";
+import type { OutboundPolicyMode } from "./ding-rules.ts";
 import { MingleError, notFound } from "./errors.ts";
 import type { LiveReplies } from "./live.ts";
+import { evaluateOutbound } from "./safety.ts";
 
 export interface SendRequest {
   readonly chatId: string;
@@ -23,11 +25,14 @@ export interface SendRequest {
   readonly inThread?: { readonly title: string } | undefined;
   /** An outcome for the whole chat, not only the thread under `replyTo` (`OutboundMessage.inChat`). */
   readonly inChat?: boolean | undefined;
+  /** Internal only: owner explicitly approved an outbound draft. Hard blocks still apply. */
+  readonly bypassDraft?: boolean | undefined;
 }
 
 export interface SendReport {
   readonly messages: readonly Message[];
-  readonly state: "sent" | "uncertain";
+  readonly state: "sent" | "uncertain" | "draft";
+  readonly draftId?: string;
   readonly degraded: readonly Degradation[];
   /** The people the text @-mentions, by contact ID and the name as written. */
   readonly mentioned: readonly { readonly contact: string; readonly name: string }[];
@@ -37,7 +42,9 @@ export interface SendReport {
   readonly thread?: string;
 }
 
-/** Everything an agent sends goes through here: lookup, splitting, retries, and marking messages answered. */
+const MEMBER_CACHE_TTL_MS = 10 * 60_000;
+
+/** Everything an agent sends goes through here: lookup, safety checks, splitting, retries, and marking messages answered. */
 export class Outbox {
   private readonly store: Store;
   private readonly live: (connectionId: string) => ChannelConnection | undefined;
@@ -46,6 +53,7 @@ export class Outbox {
   private readonly replies: LiveReplies | undefined;
   /** Whether the harness only queued a message behind the agent's running turn (unseen so far). */
   private readonly queued: (agentId: string, messageId: string) => boolean;
+  private readonly memberCache = new Map<string, { readonly members: readonly Sender[]; readonly at: number }>();
 
   constructor(
     store: Store,
@@ -89,9 +97,71 @@ export class Outbox {
       chat.kind !== "dm" && !request.notice && text.includes("@")
         ? resolveMentions(text, store.mentionCandidates(chat))
         : { mentions: [], mentioned: [], unmatched: [] };
+    let ref: ChatRef = { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) };
+
+    // Outbound safety & draft approval gate (single boundary for all IM platforms; skipped for built-in local chat & notices).
+    if (connection.platform !== "local" && !request.notice) {
+      const { config, explicit } = store.dingConfig(agentId);
+      const explicitPolicy = store.chatOutboundPolicy(chat.id);
+      const isPersonal = (connection.platform as string) === "dingtalk-personal";
+      const policy: OutboundPolicyMode =
+        explicitPolicy ??
+        (isPersonal
+          ? chat.kind === "dm"
+            ? config.outbound.defaultNewDmMode
+            : config.outbound.defaultNewGroupMode
+          : "auto");
+      const blockedContacts = store.blockedSendContacts(agentId);
+      let members: readonly Sender[] | undefined;
+      let membersVerified = false;
+      if (blockedContacts.length > 0 && chat.kind !== "dm") {
+        const verified = await this.verifyGroupMembers(chat.id, ref, live);
+        members = verified.members;
+        membersVerified = verified.verified;
+      }
+      const effectiveConfig =
+        explicit || isPersonal ? config : { ...config, outbound: { ...config.outbound, blockPlainAt: false } };
+      const decision = evaluateOutbound({
+        chatKind: chat.kind,
+        chatName: chat.name,
+        peerId: chat.peerId,
+        policy,
+        text,
+        unmatchedMentions: found.unmatched,
+        blockedContacts,
+        members,
+        membersVerified,
+        config: effectiveConfig,
+        bypassDraft: Boolean(request.bypassDraft),
+      });
+      if (decision.kind === "block") {
+        throw new MingleError(decision.code, decision.detail, 403);
+      }
+      if (decision.kind === "draft") {
+        const draft = store.insertDraft({
+          agentId,
+          chatId: chat.id,
+          replyTo: quoted?.id ?? null,
+          body: text,
+          files: request.files ?? [],
+          lineTaskId: request.lineTaskId ?? null,
+          inThread: request.inThread ?? null,
+          inChat: Boolean(request.inChat),
+        });
+        this.markAnswered(agentId, chat.id, quoted, found.mentions);
+        return {
+          messages: [],
+          state: "draft",
+          draftId: draft.id,
+          degraded: [],
+          mentioned: found.mentioned,
+          unmatched: found.unmatched,
+        };
+      }
+    }
+
     const mentions = found.mentions.length ? { mentions: found.mentions } : {};
     const chunks = split(text, live.capabilities().maxTextLength);
-    let ref: ChatRef = { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) };
     const sent: Message[] = [];
     let thread: string | undefined;
     const degraded = new Set<Degradation>(chunks.length > 1 ? ["text_split"] : []);
@@ -195,6 +265,65 @@ export class Outbox {
     }
     if (!request.notice) this.markAnswered(agentId, chat.id, quoted, found.mentions);
     return report("sent");
+  }
+
+  /** Approve a pending outbound draft (with optional edited text), still enforcing all hard safety blocks. */
+  async approveDraft(
+    agentId: string,
+    draftId: string,
+    editedBody?: string,
+  ): Promise<{ readonly draft: OutboundDraft; readonly report: SendReport }> {
+    const draft = this.store.draft(draftId);
+    if (!draft || draft.agentId !== agentId) throw notFound("draft", draftId);
+    if (draft.status !== "pending") {
+      throw new MingleError("draft_already_resolved", `draft ${draftId} is already ${draft.status}`, 409);
+    }
+    const text = (editedBody ?? draft.body).trim();
+    const report = await this.send(agentId, {
+      chatId: draft.chatId,
+      text,
+      replyTo: draft.replyTo ?? undefined,
+      files: draft.files.length ? draft.files : undefined,
+      lineTaskId: draft.lineTaskId ?? undefined,
+      inThread: draft.inThread ?? undefined,
+      inChat: draft.inChat || undefined,
+      bypassDraft: true,
+    });
+    const firstId = report.messages[0]?.id ?? null;
+    this.store.resolveDraft(draft.id, "sent", firstId, text);
+    return { draft: this.store.draft(draft.id) as OutboundDraft, report };
+  }
+
+  /** Discard a pending outbound draft without sending it. */
+  discardDraft(agentId: string, draftId: string): OutboundDraft {
+    const draft = this.store.draft(draftId);
+    if (!draft || draft.agentId !== agentId) throw notFound("draft", draftId);
+    if (draft.status !== "pending") {
+      throw new MingleError("draft_already_resolved", `draft ${draftId} is already ${draft.status}`, 409);
+    }
+    this.store.resolveDraft(draft.id, "discarded");
+    return this.store.draft(draft.id) as OutboundDraft;
+  }
+
+  private async verifyGroupMembers(
+    chatId: string,
+    ref: ChatRef,
+    live: ChannelConnection,
+  ): Promise<{ readonly members: readonly Sender[]; readonly verified: boolean }> {
+    const cached = this.memberCache.get(chatId);
+    if (cached && Date.now() - cached.at < MEMBER_CACHE_TTL_MS) {
+      return { members: cached.members, verified: true };
+    }
+    if (!live.capabilities().listMembers) {
+      return { members: [], verified: false };
+    }
+    try {
+      const members = await live.listMembers(ref);
+      this.memberCache.set(chatId, { members, at: Date.now() });
+      return { members, verified: true };
+    } catch {
+      return { members: [], verified: false };
+    }
   }
 
   private async attempt(
