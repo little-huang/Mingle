@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ChangeEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
   type AgentView,
   api,
@@ -66,6 +66,40 @@ export function DingRulesPanel({
   const [blockPlatformId, setBlockPlatformId] = useState("");
   const [blockAliases, setBlockAliases] = useState("");
   const [blockReason, setBlockReason] = useState("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportPreset = async () => {
+    setError(null);
+    try {
+      const preset = await api.exportDingConfig(agent.id);
+      const blob = new Blob([`${JSON.stringify(preset, null, 2)}\n`], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mingle-ding-rules-${agent.slug || "preset"}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setSavedNotice(t("rules.exported"));
+    } catch (e) {
+      setError(errorText(t, e));
+    }
+  };
+
+  const handleImportPreset = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError(null);
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      const res = await api.importDingConfig(agent.id, parsed);
+      setConfig(res.config);
+      setDirty(false);
+      setSavedNotice(t("rules.imported"));
+    } catch (err) {
+      setError(err instanceof SyntaxError ? t("rules.importInvalid") : errorText(t, err));
+    }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -564,10 +598,23 @@ export function DingRulesPanel({
           </Field>
         </div>
 
-        <div className="mt-3 flex items-center gap-3">
+        <div className="mt-3 flex flex-wrap items-center gap-2.5">
           <Button variant="primary" disabled={!dirty || saving} onClick={() => void saveConfig()}>
             {saving ? t("rules.saving") : t("rules.save")}
           </Button>
+          <Button small onClick={() => void handleExportPreset()}>
+            {t("rules.exportPreset")}
+          </Button>
+          <Button small onClick={() => fileInputRef.current?.click()}>
+            {t("rules.importPreset")}
+          </Button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => void handleImportPreset(e)}
+          />
           {savedNotice ? <span className="text-small text-green">{savedNotice}</span> : null}
         </div>
       </Section>

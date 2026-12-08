@@ -833,6 +833,13 @@ export const api = {
     call<{ config: DingRulesConfig; explicit: boolean }>("GET", `/v1/admin/agents/${id}/ding-config`),
   setDingConfig: (id: string, patch: unknown) =>
     call<{ config: DingRulesConfig; explicit: boolean }>("PUT", `/v1/admin/agents/${id}/ding-config`, patch),
+  exportDingConfig: (id: string) =>
+    call<{ schema: string; name?: string; exportedAt: string; config: DingRulesConfig }>(
+      "GET",
+      `/v1/admin/agents/${id}/ding-config/export`,
+    ),
+  importDingConfig: (id: string, preset: unknown) =>
+    call<{ config: DingRulesConfig; imported: boolean }>("POST", `/v1/admin/agents/${id}/ding-config/import`, preset),
   safety: (id: string) =>
     call<{ policies: Record<string, OutboundPolicyMode>; blocked: BlockedSendContact[]; pendingDrafts: number }>(
       "GET",

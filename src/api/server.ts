@@ -9,6 +9,7 @@ import { Hono } from "hono";
 import QRCode from "qrcode";
 import type { CredentialField, OnboardingMethod, PermissionId, Platform, Trust } from "../channels/channel.ts";
 import { CHECK_MIN_INTERVAL_MS, checkCommand, checkUntil } from "../core/check.ts";
+import { exportSanitizedPreset, parseRulesPreset } from "../core/ding-rules.ts";
 import { sendTarget } from "../core/direct.ts";
 import { contactAlias, MingleError, notFound } from "../core/errors.ts";
 import { excerpt, renderMessage } from "../core/format.ts";
@@ -1734,6 +1735,23 @@ export function createApi(mingle: Mingle): Hono<Env> {
     const agent = mingle.agent(c.req.param("id"));
     const body = await c.req.json<unknown>().catch(() => ({}));
     return c.json({ config: mingle.updateDingConfig(agent.id, body), explicit: true });
+  });
+
+  app.get("/v1/admin/agents/:id/ding-config/export", (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const { config } = store.dingConfig(agent.id);
+    return c.json(exportSanitizedPreset(config, agent.name));
+  });
+
+  app.post("/v1/admin/agents/:id/ding-config/import", async (c) => {
+    const agent = mingle.agent(c.req.param("id"));
+    const body = await c.req.json<unknown>().catch(() => null);
+    const current = store.dingConfig(agent.id).config;
+    const merged = parseRulesPreset(body, current);
+    if (!merged) {
+      throw new MingleError("preset_invalid", "upload a valid Mingle Ding rules JSON preset", 400);
+    }
+    return c.json({ config: mingle.updateDingConfig(agent.id, merged), imported: true });
   });
 
   app.get("/v1/admin/agents/:id/safety", (c) => {

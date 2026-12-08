@@ -153,4 +153,49 @@ describe("outbound safety, blacklist cascading, and draft approval", () => {
     expect(mingle.store.chatMessages(chat.id, 100).length).toBe(before);
     expect(inputs.some((s) => s.includes("ignored now"))).toBe(false);
   });
+
+  it("exports sanitized rule presets and imports them over Admin API without leaking personal settings", async () => {
+    current = await rig(async () => {});
+    const { agentId, admin } = current;
+    await admin("PUT", `/v1/admin/agents/${agentId}/ding-config`, {
+      listen: { mode: "poll", intervalMinutes: 30, workHoursOnly: true },
+      triggers: { ownerAliases: ["私密昵称"] },
+      outbound: { bannedWords: ["禁发词"], styleHint: "5行内大白话" },
+    });
+
+    const exp = await admin("GET", `/v1/admin/agents/${agentId}/ding-config/export`);
+    expect(exp.status).toBe(200);
+    const preset = exp.json as {
+      schema: string;
+      config: {
+        listen: { intervalMinutes: number };
+        triggers: { ownerAliases: string[] };
+        outbound: { bannedWords: string[] };
+      };
+    };
+    expect(preset.schema).toBe("mingle-ding-rules/v1");
+    expect(preset.config.listen.intervalMinutes).toBe(30);
+    expect(preset.config.triggers.ownerAliases).toEqual([]);
+    expect(preset.config.outbound.bannedWords).toEqual([]);
+
+    // Import an updated preset: updates cadence while keeping local aliases & bannedWords.
+    const imp = await admin("POST", `/v1/admin/agents/${agentId}/ding-config/import`, {
+      ...preset,
+      config: { ...preset.config, listen: { ...preset.config.listen, intervalMinutes: 5 } },
+    });
+    expect(imp.status).toBe(200);
+    const after = (await admin("GET", `/v1/admin/agents/${agentId}/ding-config`)).json as {
+      config: {
+        listen: { intervalMinutes: number };
+        triggers: { ownerAliases: string[] };
+        outbound: { bannedWords: string[] };
+      };
+    };
+    expect(after.config.listen.intervalMinutes).toBe(5);
+    expect(after.config.triggers.ownerAliases).toEqual(["私密昵称"]);
+    expect(after.config.outbound.bannedWords).toEqual(["禁发词"]);
+
+    const bad = await admin("POST", `/v1/admin/agents/${agentId}/ding-config/import`, { invalid: true });
+    expect(bad.status).toBe(400);
+  });
 });

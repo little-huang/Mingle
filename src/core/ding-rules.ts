@@ -429,3 +429,64 @@ export function findBannedWords(text: string, bannedWords: readonly string[]): s
   }
   return hits;
 }
+
+export const RULES_PRESET_SCHEMA = "mingle-ding-rules/v1" as const;
+
+export interface DingRulesPreset {
+  readonly schema: typeof RULES_PRESET_SCHEMA;
+  readonly name?: string;
+  readonly exportedAt: string;
+  readonly config: DingRulesConfig;
+}
+
+/**
+ * Export a sanitized, shareable rule preset for colleagues:
+ * strips personal nicknames (`ownerAliases`) and local private banned words,
+ * and never includes chat IDs, blocked contacts, or account credentials.
+ */
+export function exportSanitizedPreset(config: DingRulesConfig, name?: string): DingRulesPreset {
+  return {
+    schema: RULES_PRESET_SCHEMA,
+    ...(name?.trim() ? { name: name.trim() } : {}),
+    exportedAt: new Date().toISOString(),
+    config: {
+      ...config,
+      triggers: {
+        ...config.triggers,
+        ownerAliases: [],
+      },
+      outbound: {
+        ...config.outbound,
+        bannedWords: [],
+      },
+    },
+  };
+}
+
+/**
+ * Parse an imported rule preset and merge into the agent's current config,
+ * preserving the local user's own `ownerAliases` and `bannedWords`.
+ */
+export function parseRulesPreset(raw: unknown, current: DingRulesConfig): DingRulesConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const source =
+    record.schema === RULES_PRESET_SCHEMA && record.config && typeof record.config === "object"
+      ? record.config
+      : record.listen || record.triggers || record.noise || record.outbound || record.replyWatch
+        ? record
+        : undefined;
+  if (!source) return undefined;
+  const merged = normalizeDingRulesConfig(source, current);
+  return {
+    ...merged,
+    triggers: {
+      ...merged.triggers,
+      ownerAliases: current.triggers.ownerAliases,
+    },
+    outbound: {
+      ...merged.outbound,
+      bannedWords: current.outbound.bannedWords,
+    },
+  };
+}

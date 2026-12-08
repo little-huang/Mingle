@@ -3,11 +3,14 @@ import {
   DEFAULT_ACK_WORDS,
   DEFAULT_WORK_WINDOWS,
   defaultDingRulesConfig,
+  exportSanitizedPreset,
   findBannedWords,
   isAckMessage,
   isStaleMessage,
   isWithinWorkHours,
   normalizeDingRulesConfig,
+  parseRulesPreset,
+  RULES_PRESET_SCHEMA,
   shouldChaseReplyWatch,
   workHoursElapsedMs,
 } from "../src/core/ding-rules.ts";
@@ -107,5 +110,32 @@ describe("ding-rules", () => {
   it("finds banned words in outbound text", () => {
     expect(findBannedWords("这是给内部代号的回复", ["内部代号", "禁用词"])).toEqual(["内部代号"]);
     expect(findBannedWords("正常业务回复", ["内部代号"])).toEqual([]);
+  });
+
+  it("exports sanitized presets without personal aliases/banned words and preserves local fields on import", () => {
+    const source = normalizeDingRulesConfig({
+      listen: { mode: "poll", intervalMinutes: 15, workHoursOnly: true },
+      triggers: { ownerAliases: ["私人花名"] },
+      outbound: { bannedWords: ["内部敏感词"], styleHint: "简洁大白话" },
+    });
+    const preset = exportSanitizedPreset(source, "Team Standard");
+    expect(preset.schema).toBe(RULES_PRESET_SCHEMA);
+    expect(preset.config.triggers.ownerAliases).toEqual([]);
+    expect(preset.config.outbound.bannedWords).toEqual([]);
+    expect(preset.config.listen.intervalMinutes).toBe(15);
+
+    const localCurrent = normalizeDingRulesConfig({
+      triggers: { ownerAliases: ["我的花名"] },
+      outbound: { bannedWords: ["我的禁词"] },
+    });
+    const merged = parseRulesPreset(preset, localCurrent);
+    expect(merged).toBeDefined();
+    expect(merged?.listen.mode).toBe("poll");
+    expect(merged?.listen.intervalMinutes).toBe(15);
+    expect(merged?.listen.workHoursOnly).toBe(true);
+    expect(merged?.outbound.styleHint).toBe("简洁大白话");
+    expect(merged?.triggers.ownerAliases).toEqual(["我的花名"]);
+    expect(merged?.outbound.bannedWords).toEqual(["我的禁词"]);
+    expect(parseRulesPreset("not-an-object", localCurrent)).toBeUndefined();
   });
 });
