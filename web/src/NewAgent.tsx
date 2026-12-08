@@ -21,7 +21,7 @@ import {
   Textarea,
 } from "./ui.tsx";
 
-const ROLE_TEMPLATES = ["assistant", "group", "coder", "translator", "tutor", "coach"] as const;
+const ROLE_TEMPLATES = ["dev", "pm", "delivery", "support", "assistant", "group", "coder", "translator"] as const;
 
 /** Companion-like names the dice button suggests, picked for the console's language. */
 const NAME_POOLS: Record<Locale, readonly string[]> = {

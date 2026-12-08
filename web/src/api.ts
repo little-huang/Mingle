@@ -83,6 +83,7 @@ export type Platform =
   | "wecom"
   | "feishu"
   | "dingtalk"
+  | "dingtalk-personal"
   | "qq"
   | "slack"
   | "discord"
@@ -91,6 +92,114 @@ export type Platform =
   | "github"
   /** The owner's private chat in the console (docs/spec.md 6.9): built in, never a chat app in the lists. */
   | "local";
+
+export type OutboundPolicyMode = "auto" | "draft" | "nosend" | "exclude";
+export type FollowUpUrgency = "off" | "urgent" | "normal" | "low";
+
+export interface WorkHoursWindow {
+  start: string;
+  end: string;
+}
+
+export interface DingRulesConfig {
+  listen: {
+    mode: "stream" | "poll";
+    intervalMinutes: number;
+    fallbackToPoll: boolean;
+    workHoursOnly: boolean;
+    workDays: number[];
+    workWindows: WorkHoursWindow[];
+  };
+  triggers: {
+    atMe: boolean;
+    quoteMe: boolean;
+    directMessage: boolean;
+    atAll: boolean;
+    smallGroupAuto: boolean;
+    smallGroupMaxUsers: number;
+    ownerAliases: string[];
+  };
+  noise: {
+    ignoreAcks: boolean;
+    ackWords: string[];
+    staleHours: number;
+    skipIfOwnerRepliedText: boolean;
+    keepIfOwnerOnlyReacted: boolean;
+  };
+  outbound: {
+    defaultNewGroupMode: OutboundPolicyMode;
+    defaultNewDmMode: OutboundPolicyMode;
+    failClosedOnUnknownMembers: boolean;
+    blockPlainAt: boolean;
+    bannedWords: string[];
+    aiTag: boolean;
+    preferQuoteReply: boolean;
+    styleHint: string;
+  };
+  replyWatch: {
+    enabled: boolean;
+    defaultUrgency: FollowUpUrgency;
+    defaultAckCompletes: boolean;
+    maxChases: number;
+    backoffMinutes: number[];
+  };
+  extraSources: {
+    minutesIntervalMinutes: number;
+    todoIntervalMinutes: number;
+  };
+  watchdog: {
+    enabled: boolean;
+    wrapupGraceMinutes: number;
+    missedMentionScanMinutes: number;
+  };
+}
+
+export interface BlockedSendContact {
+  id: string;
+  agentId: string;
+  platformId: string | null;
+  name: string;
+  aliases: string[];
+  reason: string | null;
+  createdAt: number;
+}
+
+export interface OutboundDraft {
+  id: string;
+  agentId: string;
+  chatId: string;
+  chatName: string | null;
+  chatKind: "dm" | "group" | "thread";
+  platform: Platform;
+  replyTo: string | null;
+  body: string;
+  files: string[];
+  status: "pending" | "sent" | "discarded";
+  sentMessageId: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface ReplyWatch {
+  id: string;
+  agentId: string;
+  chatId: string;
+  chatName: string | null;
+  targetPlatformId: string | null;
+  targetName: string | null;
+  sentMessageId: string | null;
+  summary: string;
+  urgency: FollowUpUrgency;
+  ackCompletes: boolean;
+  status: "watching" | "replied" | "chased_max" | "completed" | "cancelled";
+  chaseCount: number;
+  maxChases: number;
+  lastActivityAt: number;
+  nextCheckAt: number;
+  backoffIndex: number;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface ConnectionView {
   id: string;
@@ -720,4 +829,40 @@ export const api = {
   setProxy: (patch: ProxyPatch) => call<ProxyView>("PUT", "/v1/admin/proxy", patch),
   testProxy: (input: { url?: string; useSaved?: boolean }) =>
     call<ProxyTestResult>("POST", "/v1/admin/proxy/test", input),
+  dingConfig: (id: string) =>
+    call<{ config: DingRulesConfig; explicit: boolean }>("GET", `/v1/admin/agents/${id}/ding-config`),
+  setDingConfig: (id: string, patch: unknown) =>
+    call<{ config: DingRulesConfig; explicit: boolean }>("PUT", `/v1/admin/agents/${id}/ding-config`, patch),
+  safety: (id: string) =>
+    call<{ policies: Record<string, OutboundPolicyMode>; blocked: BlockedSendContact[]; pendingDrafts: number }>(
+      "GET",
+      `/v1/admin/agents/${id}/safety`,
+    ),
+  setChatOutboundPolicy: (id: string, chatId: string, mode: OutboundPolicyMode) =>
+    call<{ chatId: string; mode: OutboundPolicyMode }>(
+      "PUT",
+      `/v1/admin/agents/${id}/chats/${chatId}/outbound-policy`,
+      {
+        mode,
+      },
+    ),
+  addBlockedContact: (id: string, input: { name: string; platformId?: string; aliases?: string[]; reason?: string }) =>
+    call<BlockedSendContact>("POST", `/v1/admin/agents/${id}/blocked-contacts`, input),
+  removeBlockedContact: (id: string, blockId: string) =>
+    call("DELETE", `/v1/admin/agents/${id}/blocked-contacts/${blockId}`),
+  drafts: (id: string, status?: "pending" | "sent" | "discarded") =>
+    call<{ drafts: OutboundDraft[]; pending: number }>(
+      "GET",
+      `/v1/admin/agents/${id}/drafts${status ? `?status=${status}` : ""}`,
+    ),
+  approveDraft: (id: string, draftId: string, input?: { body?: string; setChatAuto?: boolean }) =>
+    call<{ draft: OutboundDraft }>("POST", `/v1/admin/agents/${id}/drafts/${draftId}/approve`, input ?? {}),
+  discardDraft: (id: string, draftId: string) =>
+    call<{ draft: OutboundDraft }>("POST", `/v1/admin/agents/${id}/drafts/${draftId}/discard`),
+  replyWatches: (id: string) => call<{ watches: ReplyWatch[] }>("GET", `/v1/admin/agents/${id}/reply-watches`),
+  updateReplyWatch: (
+    id: string,
+    watchId: string,
+    patch: { status?: ReplyWatch["status"]; urgency?: FollowUpUrgency },
+  ) => call<{ watch: ReplyWatch }>("PATCH", `/v1/admin/agents/${id}/reply-watches/${watchId}`, patch),
 };

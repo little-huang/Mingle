@@ -29,6 +29,7 @@ import {
   ReconnectButton,
 } from "./ChatApps.tsx";
 import { fetchCached, peek, prefetchCached, reconcileList, remember, useCached } from "./cache.ts";
+import { DingRulesPanel } from "./DingRulesPanel.tsx";
 import { HandoffItem, HandoffSection } from "./Handoff.tsx";
 import { errorText, type MessageKey, statusDetailText, type Translate, useI18n } from "./i18n.ts";
 import { ModelPicker } from "./NewAgent.tsx";
@@ -72,8 +73,8 @@ import { checkFailureSummary, reminderStatus, taskStatus, type WorkDot } from ".
 
 type WorkData = { tasks: Task[]; reminders: Reminder[] };
 
-type Tab = "activity" | "chat" | "settings";
-const TABS: readonly Tab[] = ["activity", "chat", "settings"];
+type Tab = "activity" | "chat" | "rules" | "settings";
+const TABS: readonly Tab[] = ["activity", "chat", "rules", "settings"];
 
 export const AgentPage = memo(function AgentPage({
   agent,
@@ -107,6 +108,13 @@ export const AgentPage = memo(function AgentPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [tab, setTab] = useState<Tab>(() => requestedTab?.tab ?? "activity");
+  const [pendingDrafts, setPendingDrafts] = useState(0);
+  useEffect(() => {
+    void api
+      .drafts(agent.id, "pending")
+      .then((res) => setPendingDrafts(res.pending))
+      .catch(() => {});
+  }, [agent.id]);
   const connectionsRef = useRef<HTMLElement>(null);
   const handoffRef = useRef<HTMLDivElement>(null);
   const [handoffRequest, setHandoffRequest] = useState(0);
@@ -409,9 +417,16 @@ export const AgentPage = memo(function AgentPage({
               // Each neighbour of the tab shown carries the key that goes to it.
               options={TABS.map((value, i) => {
                 const step = i - TABS.indexOf(tab);
-                const label = t(
-                  value === "activity" ? "agent.tabActivity" : value === "chat" ? "agent.tabChat" : "agent.tabSettings",
-                );
+                const label =
+                  value === "activity"
+                    ? t("agent.tabActivity")
+                    : value === "chat"
+                      ? t("agent.tabChat")
+                      : value === "rules"
+                        ? pendingDrafts > 0
+                          ? `${t("agent.tabRules")} (${pendingDrafts})`
+                          : t("agent.tabRules")
+                        : t("agent.tabSettings");
                 return step === -1 || step === 1
                   ? { value, label, keys: KEYS.tab(step === 1 ? 1 : 0) }
                   : { value, label };
@@ -454,7 +469,18 @@ export const AgentPage = memo(function AgentPage({
               {paused ? <PausedCard name={agent.name} disabled={switching} onResume={() => setPaused(false)} /> : null}
               {agent.status === "error" ? <AgentError agent={agent} /> : null}
 
-              {tab === "settings" && openBot ? (
+              {tab === "rules" ? (
+                <DingRulesPanel
+                  agent={agent}
+                  chats={(conversations ?? []).map((c) => ({
+                    id: c.chat.id,
+                    name: c.chat.name,
+                    kind: c.chat.kind,
+                    platform: c.platform,
+                  }))}
+                  onPendingChange={setPendingDrafts}
+                />
+              ) : tab === "settings" && openBot ? (
                 <BotPage
                   agent={agent}
                   connection={openBot}
