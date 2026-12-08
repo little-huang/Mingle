@@ -14,7 +14,7 @@ import { fullReason } from "./cold.ts";
  */
 
 /** Lines of one agent working at the same time; more wait their turn. */
-export const MAX_LINES = 3;
+export const MAX_LINES = 50;
 
 export interface LineDeps {
   readonly store: Store;
@@ -57,6 +57,8 @@ export interface LineDeps {
    * before it closes the session. Default `SETTLE_MS`.
    */
   readonly settleMs?: number;
+  /** Maximum lines running at once for one agent. Default `MAX_LINES`. */
+  readonly maxLines?: number;
 }
 
 /**
@@ -269,8 +271,9 @@ export class Lines {
       .activeLines(agentId)
       .map((task) => ({ task, line: this.line(task) }))
       .filter(({ line }) => !line.active);
+    const limit = this.deps.maxLines ?? MAX_LINES;
     for (const { task, line } of waiting) {
-      if (working() >= MAX_LINES) break;
+      if (working() >= limit) break;
       // Queued since a restart with nothing in hand: it starts from its brief again.
       if (!line.pending.length) line.pending.push(this.brief(task));
       void this.run(line);

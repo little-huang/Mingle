@@ -128,37 +128,42 @@ describe("lines", () => {
     expect(done.stderr + done.stdout).toContain("line_only");
   });
 
-  it("runs at most three lines at once and starts the next when one is free", async () => {
+  it("runs at most maxLines at once (default 50) and starts the next when one is free", async () => {
+    expect(MAX_LINES).toBe(50);
+    const cap = 3;
     const gates: (() => void)[] = [];
     let running = 0;
     let most = 0;
-    current = await rig(async (t) => {
-      if (isLine(t)) {
-        running++;
-        most = Math.max(most, running);
-        await new Promise<void>((r) => gates.push(r));
-        running--;
-        await runCli(env(t), ["task", "done", taskOf(t.input)], "done");
-        return;
-      }
-      for (const id of messageIds(t.input)) await runCli(env(t), ["task", "run", `Job ${id}`, "--from", id], "go");
-    });
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) {
+          running++;
+          most = Math.max(most, running);
+          await new Promise<void>((r) => gates.push(r));
+          running--;
+          await runCli(env(t), ["task", "done", taskOf(t.input)], "done");
+          return;
+        }
+        for (const id of messageIds(t.input)) await runCli(env(t), ["task", "run", `Job ${id}`, "--from", id], "go");
+      },
+      { maxLines: cap },
+    );
     const { channel, mingle, agentId } = current;
-    for (let i = 0; i < MAX_LINES + 1; i++) {
+    for (let i = 0; i < cap + 1; i++) {
       channel.receive({ text: `@Alex job ${i}`, chat: { platformId: `-3${i}`, kind: "group", name: `G${i}` } });
     }
     // The main session may start the fourth in a later turn than the first three.
-    await until(() => gates.length === MAX_LINES && mingle.store.activeLines(agentId).length === MAX_LINES + 1);
+    await until(() => gates.length === cap && mingle.store.activeLines(agentId).length === cap + 1);
     await new Promise((r) => setTimeout(r, 200));
-    expect(gates).toHaveLength(MAX_LINES);
+    expect(gates).toHaveLength(cap);
     expect(mingle.store.activeLines(agentId).filter((t) => t.lineState === "queued")).toHaveLength(1);
     gates.shift()?.();
-    await until(() => gates.length === MAX_LINES);
+    await until(() => gates.length === cap);
     // The fourth started once one finished; let the rest go.
     expect(mingle.store.activeLines(agentId).filter((t) => t.lineState === "queued")).toHaveLength(0);
     for (const open of gates.splice(0)) open();
     await until(() => mingle.store.activeLines(agentId).length === 0);
-    expect(most).toBe(MAX_LINES);
+    expect(most).toBe(cap);
   });
 
   it("stops every line with /stop, one from the console, and carries on after a restart", async () => {
@@ -240,29 +245,33 @@ describe("lines", () => {
   });
 
   it("keeps a follow-up that waits for a free line across a restart", async () => {
+    const cap = 3;
     const quickInputs: string[] = [];
     let runs = 0;
-    current = await rig(async (t) => {
-      if (isLine(t)) {
-        if (/\] quick\n/.test(t.input) || t.input.includes("FOLLOWUP")) quickInputs.push(t.input);
-        if (/\] quick\n/.test(t.input) && !t.input.includes("reported last time")) {
-          await runCli(env(t), ["message", "reply", fromOf(t.input)], "Quick done.");
-          await runCli(env(t), ["task", "done", taskOf(t.input)], "ok");
-        } else if (t.input.includes("[task=") && !t.input.includes("FOLLOWUP")) {
-          await new Promise(() => {}); // busy until stopped
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) {
+          if (/\] quick\n/.test(t.input) || t.input.includes("FOLLOWUP")) quickInputs.push(t.input);
+          if (/\] quick\n/.test(t.input) && !t.input.includes("reported last time")) {
+            await runCli(env(t), ["message", "reply", fromOf(t.input)], "Quick done.");
+            await runCli(env(t), ["task", "done", taskOf(t.input)], "ok");
+          } else if (t.input.includes("[task=") && !t.input.includes("FOLLOWUP")) {
+            await new Promise(() => {}); // busy until stopped
+          }
+          return;
         }
-        return;
-      }
-      for (const id of messageIds(t.input))
-        await runCli(env(t), ["task", "run", runs++ === 0 ? "quick" : "slow", "--from", id], "go");
-    });
+        for (const id of messageIds(t.input))
+          await runCli(env(t), ["task", "run", runs++ === 0 ? "quick" : "slow", "--from", id], "go");
+      },
+      { maxLines: cap },
+    );
     const { channel, mingle, agentId } = current;
     const group = (n: string) => ({ platformId: `-7${n}`, kind: "group" as const, name: `G${n}` });
     channel.receive({ text: "@Alex quick", chat: group("q") });
     await until(() => channel.sent.some((m) => m.text === "Quick done."));
     await until(() => mingle.store.activeLines(agentId).length === 0);
-    for (let i = 0; i < MAX_LINES; i++) channel.receive({ text: `@Alex slow ${i}`, chat: group(String(i)) });
-    await until(() => mingle.store.activeLines(agentId).filter((t) => t.lineState === "running").length === MAX_LINES);
+    for (let i = 0; i < cap; i++) channel.receive({ text: `@Alex slow ${i}`, chat: group(String(i)) });
+    await until(() => mingle.store.activeLines(agentId).filter((t) => t.lineState === "running").length === cap);
 
     // A follow-up to the finished work waits: every line is busy.
     const quick = channel.sent.find((m) => m.text === "Quick done.");

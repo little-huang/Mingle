@@ -178,6 +178,8 @@ export interface MingleOptions {
   readonly emptyTurnWaitMs?: number;
   /** See `LineDeps.settleMs`. */
   readonly lineSettleMs?: number;
+  /** See `LineDeps.maxLines`. */
+  readonly maxLines?: number;
   /** See `RuntimeDeps.stallMs`. */
   readonly stallMs?: number;
   /** Which agents open a fresh session on a cold start (`cold.ts`); the value of `MINGLE_COLD_START`. */
@@ -400,6 +402,7 @@ export class Mingle {
     this.lines = new Lines({
       store: this.store,
       harness: options.harness,
+      ...(options.maxLines !== undefined ? { maxLines: options.maxLines } : {}),
       dir: (agent, task) => join(options.paths.home, "lines", agent.slug, task.id),
       manual: (agent, task) =>
         renderManual(

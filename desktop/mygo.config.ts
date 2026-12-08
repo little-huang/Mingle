@@ -7,17 +7,17 @@ const { version } = JSON.parse(readFileSync(new URL("../package.json", import.me
 };
 
 export default {
-  name: "Mingle",
-  slug: "mingle",
-  identifier: "io.github.earayu.mingle",
+  name: "Mingle Ding",
+  slug: "mingle-ding",
+  identifier: "io.github.little-huang.mingle-ding",
   // The app and the npm package release together, from one version.
   version,
-  copyright: "© 2026 Mingle contributors",
+  copyright: "© 2026 Mingle & Mingle Ding contributors",
   license: "MIT",
   out: "build",
   updates: {
-    publicKey: "sPkcU9YfvgSNIpGsaSHyvJgx+Tf/jCRJpjOdlzHIOGM=",
-    github: "earayu/Mingle",
+    publicKey: process.env.MINGLE_DING_UPDATER_PUBLIC_KEY ?? "",
+    github: "little-huang/Mingle",
     // Release notes for the update window: the version's section of the root changelog.
     changelog: "../CHANGELOG.md",
   },

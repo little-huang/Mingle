@@ -292,6 +292,8 @@ export async function rig(
     emptyTurnWaitMs?: number;
     /** How long a turn may go without any harness event before Mingle stops it. */
     stallMs?: number;
+    /** Override max concurrent lines (`MingleOptions.maxLines`). */
+    maxLines?: number;
     live?: boolean;
     channels?: Partial<Record<Platform, Channel>>;
     /** Change what the harness reports, e.g. to make a failed turn look like a sign-in problem. */
@@ -363,6 +365,7 @@ export async function rig(
     // A real harness needs the time to begin its own turn after background work.
     ...(options.real ? {} : { lineSettleMs: 300 }),
     ...(options.stallMs !== undefined ? { stallMs: options.stallMs } : {}),
+    ...(options.maxLines !== undefined ? { maxLines: options.maxLines } : {}),
     ...(options.coldStart ? { coldStart: options.coldStart } : {}),
     reminderTickMs: 60_000,
     retryDelaysMs: [10],
