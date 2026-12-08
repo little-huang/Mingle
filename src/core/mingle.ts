@@ -1805,7 +1805,18 @@ export class Mingle {
         await this.drive(id, { kind: "failed", code: "credentials_missing" }, gen);
         return;
       }
-      live = await this.channel(connection.platform).connect(credentials, {
+      const effectiveCredentials =
+        connection.platform === "dingtalk-personal"
+          ? (() => {
+              const cfg = this.store.dingConfig(connection.agentId).config;
+              return {
+                ...credentials,
+                listenMode: cfg.listen.mode,
+                pollIntervalMs: String(cfg.listen.intervalMinutes * 60_000),
+              };
+            })()
+          : credentials;
+      live = await this.channel(connection.platform).connect(effectiveCredentials, {
         onMessage: (message) => {
           if (this.links.get(id)?.gen !== gen) return;
           try {

@@ -17,6 +17,7 @@ export type Platform =
   | "wecom"
   | "feishu"
   | "dingtalk"
+  | "dingtalk-personal"
   | "qq"
   | "slack"
   | "discord"

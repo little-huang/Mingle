@@ -1,0 +1,468 @@
+import { execFile, spawn } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import { access } from "node:fs/promises";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+
+/**
+ * Process boundary for DingTalk's `dws` CLI (`v1.0.61+`).
+ *
+ * This is the only module in `src/channels/dingtalk-personal/` that touches `node:child_process`.
+ * Everything above depends on the injectable `DwsRunner` interface so unit tests run completely
+ * offline without spawning real processes.
+ */
+
+export type DwsListenMode = "stream" | "poll";
+
+export interface DwsListenConfig {
+  readonly mode: DwsListenMode;
+  readonly pollIntervalMs: number;
+}
+
+/** Default polling interval (1 minute). */
+export const DEFAULT_POLL_INTERVAL_MS = 60_000;
+
+/** Supported UI presets: 1m, 5m, 15m, 30m, 1h. */
+export const POLL_INTERVAL_PRESETS_MS = [60_000, 300_000, 900_000, 1_800_000, 3_600_000] as const;
+
+export interface DwsExecOptions {
+  readonly timeoutMs?: number;
+  readonly cwd?: string;
+  readonly signal?: AbortSignal;
+  /** When true, exit code 0 with non-JSON stdout resolves to `{ raw: stdout }` instead of throwing. */
+  readonly allowNonJson?: boolean;
+}
+
+export interface DwsSpawnOptions {
+  readonly cwd?: string;
+}
+
+export interface DwsStreamHandle {
+  readonly stdout: NodeJS.ReadableStream;
+  readonly stderr: NodeJS.ReadableStream;
+  readonly pid: number | undefined;
+  on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  on(event: "error", listener: (error: Error) => void): this;
+  once(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  once(event: "error", listener: (error: Error) => void): this;
+  off(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  off(event: "error", listener: (error: Error) => void): this;
+  /** Gracefully stops the stream process using SIGTERM (never SIGKILL). */
+  stop(): Promise<void>;
+}
+
+export interface DwsRunner {
+  findBinary(): Promise<string | undefined>;
+  execJson<T = unknown>(args: readonly string[], options?: DwsExecOptions): Promise<T>;
+  spawnStream(args: readonly string[], options?: DwsSpawnOptions): DwsStreamHandle;
+}
+
+export interface DwsErrorPayload {
+  readonly message: string | undefined;
+  readonly category: string | undefined;
+  readonly reason: string | undefined;
+  readonly code: number | string | undefined;
+  readonly retryable: boolean | undefined;
+  readonly retryAfterSeconds: number | undefined;
+  readonly nextRetryAt: string | undefined;
+}
+
+export interface DwsCliErrorInit {
+  readonly message: string;
+  readonly exitCode?: number | null;
+  readonly stderr?: string;
+  readonly stdout?: string;
+  readonly category?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly code?: number | string | undefined;
+  readonly retryable?: boolean | undefined;
+  readonly retryAfterSeconds?: number | undefined;
+  readonly nextRetryAt?: string | undefined;
+  readonly timedOut?: boolean;
+}
+
+export class DwsCliError extends Error {
+  readonly exitCode: number | null;
+  readonly stderr: string;
+  readonly stdout: string;
+  readonly category: string | undefined;
+  readonly reason: string | undefined;
+  readonly code: number | string | undefined;
+  readonly retryable: boolean | undefined;
+  readonly retryAfterSeconds: number | undefined;
+  readonly nextRetryAt: string | undefined;
+  readonly timedOut: boolean;
+
+  constructor(init: DwsCliErrorInit) {
+    super(init.message);
+    this.name = "DwsCliError";
+    this.exitCode = init.exitCode ?? null;
+    this.stderr = init.stderr ?? "";
+    this.stdout = init.stdout ?? "";
+    this.category = init.category;
+    this.reason = init.reason;
+    this.code = init.code;
+    this.retryable = init.retryable;
+    this.retryAfterSeconds = init.retryAfterSeconds;
+    this.nextRetryAt = init.nextRetryAt;
+    this.timedOut = init.timedOut ?? false;
+  }
+}
+
+export interface FindBinaryOptions {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly home?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly exists?: (path: string) => Promise<boolean>;
+}
+
+const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
+const DEFAULT_STOP_WAIT_MS = 5_000;
+const MAX_EXEC_BUFFER_BYTES = 16 * 1024 * 1024;
+
+/** Checks whether `candidate` is an existing executable (or readable file on Windows). */
+async function defaultExists(candidate: string, platform: NodeJS.Platform): Promise<boolean> {
+  try {
+    await access(candidate, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the `dws` executable path without spawning a subprocess.
+ *
+ * Order:
+ * 1. `DWS_BIN` environment variable
+ * 2. `~/.local/bin/dws` (or `dws.exe` on Windows)
+ * 3. `/opt/homebrew/bin/dws`
+ * 4. `/usr/local/bin/dws`
+ * 5. Windows `%LOCALAPPDATA%/dws/dws.exe`
+ * 6. Entries on `PATH`
+ */
+export async function findDwsBinary(options: FindBinaryOptions = {}): Promise<string | undefined> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir();
+  const exists = options.exists ?? ((p: string) => defaultExists(p, platform));
+  const binName = platform === "win32" ? "dws.exe" : "dws";
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string | undefined) => {
+    if (!p) return;
+    const trimmed = p.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    candidates.push(trimmed);
+  };
+
+  add(env.DWS_BIN);
+  add(join(home, ".local", "bin", binName));
+  if (platform !== "win32") {
+    add("/opt/homebrew/bin/dws");
+    add("/usr/local/bin/dws");
+  }
+  const localAppData = env.LOCALAPPDATA;
+  if (platform === "win32" || localAppData) {
+    if (localAppData) add(join(localAppData, "dws", "dws.exe"));
+  }
+
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  const sep = platform === "win32" ? ";" : delimiter;
+  for (const dir of pathEnv.split(sep)) {
+    const clean = dir.trim();
+    if (clean) add(join(clean, binName));
+  }
+
+  for (const candidate of candidates) {
+    if (await exists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** Parses structured error metadata from `dws` JSON output or diagnostic key=value stderr lines. */
+export function parseDwsErrorPayload(raw: string): DwsErrorPayload {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      message: undefined,
+      category: undefined,
+      reason: undefined,
+      code: undefined,
+      retryable: undefined,
+      retryAfterSeconds: undefined,
+      nextRetryAt: undefined,
+    };
+  }
+
+  const parsed = extractJsonObject(trimmed);
+  if (parsed) {
+    const errObj = isRecord(parsed.error) ? parsed.error : parsed;
+    const details = isRecord(errObj.details) ? errObj.details : undefined;
+    const retryable =
+      typeof errObj.retryable === "boolean"
+        ? errObj.retryable
+        : typeof details?.retryable === "boolean"
+          ? details.retryable
+          : undefined;
+    const retryAfterSeconds = readNumber(
+      errObj.retry_after_seconds ??
+        errObj.retryAfterSeconds ??
+        details?.retry_after_seconds ??
+        details?.retryAfterSeconds,
+    );
+    const nextRetryAt = readString(
+      errObj.next_retry_at ?? errObj.nextRetryAt ?? details?.next_retry_at ?? details?.nextRetryAt,
+    );
+    const reason = readString(errObj.reason ?? details?.reason);
+    return {
+      message: readString(errObj.message ?? errObj.hint),
+      category: readString(errObj.category),
+      reason,
+      code: typeof errObj.code === "number" || typeof errObj.code === "string" ? errObj.code : undefined,
+      retryable: reason === "terminal_hold" ? false : retryable,
+      retryAfterSeconds,
+      nextRetryAt,
+    };
+  }
+
+  // Fallback: parse diagnostic key=value tokens from stderr text.
+  const retryMatch = /\bretryable=(true|false)\b/i.exec(trimmed);
+  const afterMatch = /\bretry_after_seconds=(\d+(?:\.\d+)?)\b/i.exec(trimmed);
+  const nextAtMatch = /\bnext_retry_at=([^\s,]+)/i.exec(trimmed);
+  const terminalHold = /\bterminal_hold\b/i.test(trimmed);
+  const retryable = terminalHold ? false : retryMatch ? (retryMatch[1] ?? "").toLowerCase() === "true" : undefined;
+
+  return {
+    message: trimmed
+      .split(/\r?\n/)
+      .find((l) => l.trim().length > 0)
+      ?.trim(),
+    category: undefined,
+    reason: terminalHold ? "terminal_hold" : undefined,
+    code: undefined,
+    retryable,
+    retryAfterSeconds: afterMatch ? Number(afterMatch[1]) : undefined,
+    nextRetryAt: nextAtMatch?.[1],
+  };
+}
+
+export interface CreateDwsRunnerOptions {
+  /** Override binary path instead of resolving via `findDwsBinary`. */
+  readonly binary?: string;
+  /** Maximum time `stop()` waits after SIGTERM before resolving (still never sends SIGKILL). */
+  readonly stopTimeoutMs?: number;
+}
+
+/** Default production `DwsRunner` backed by `node:child_process`. */
+export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner {
+  const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_WAIT_MS;
+  let cachedBinary: string | undefined = options.binary;
+
+  async function resolveBinary(): Promise<string> {
+    if (cachedBinary) return cachedBinary;
+    const found = await findDwsBinary();
+    if (!found) {
+      throw new DwsCliError({
+        message: "dws CLI binary not found",
+        reason: "dws_not_found",
+        retryable: false,
+      });
+    }
+    cachedBinary = found;
+    return found;
+  }
+
+  return {
+    async findBinary(): Promise<string | undefined> {
+      if (options.binary) return options.binary;
+      const found = await findDwsBinary();
+      if (found) cachedBinary = found;
+      return found;
+    },
+
+    async execJson<T = unknown>(args: readonly string[], execOptions: DwsExecOptions = {}): Promise<T> {
+      const bin = await resolveBinary();
+      const timeoutMs = execOptions.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+      return await new Promise<T>((resolve, reject) => {
+        execFile(
+          bin,
+          [...args],
+          {
+            timeout: timeoutMs,
+            maxBuffer: MAX_EXEC_BUFFER_BYTES,
+            ...(execOptions.cwd ? { cwd: execOptions.cwd } : {}),
+            ...(execOptions.signal ? { signal: execOptions.signal } : {}),
+          },
+          (error, stdout, stderr) => {
+            const outStr = String(stdout ?? "");
+            const errStr = String(stderr ?? "");
+            if (error) {
+              const errWithProps = error as NodeJS.ErrnoException & {
+                killed?: boolean;
+                code?: number | string;
+              };
+              const timedOut = errWithProps.killed === true && !execOptions.signal?.aborted;
+              const payload = parseDwsErrorPayload(outStr || errStr);
+              const fallbackPayload = payload.message ? payload : parseDwsErrorPayload(errStr);
+              const exitCode = typeof errWithProps.code === "number" ? errWithProps.code : null;
+              reject(
+                new DwsCliError({
+                  message:
+                    fallbackPayload.message ??
+                    (errStr.trim() || error.message || `dws exited with code ${exitCode ?? "unknown"}`),
+                  exitCode,
+                  stderr: errStr,
+                  stdout: outStr,
+                  category: fallbackPayload.category,
+                  reason: fallbackPayload.reason,
+                  code: fallbackPayload.code ?? (typeof errWithProps.code === "string" ? errWithProps.code : undefined),
+                  retryable: timedOut ? false : fallbackPayload.retryable,
+                  retryAfterSeconds: fallbackPayload.retryAfterSeconds,
+                  nextRetryAt: fallbackPayload.nextRetryAt,
+                  timedOut,
+                }),
+              );
+              return;
+            }
+
+            const trimmed = outStr.trim();
+            if (!trimmed) {
+              resolve({} as T);
+              return;
+            }
+            try {
+              resolve(JSON.parse(trimmed) as T);
+            } catch {
+              const extracted = extractJsonObject(trimmed);
+              if (extracted !== undefined) {
+                resolve(extracted as T);
+                return;
+              }
+              if (execOptions.allowNonJson) {
+                resolve({ raw: trimmed } as T);
+                return;
+              }
+              reject(
+                new DwsCliError({
+                  message: `dws returned invalid JSON: ${trimmed.slice(0, 200)}`,
+                  exitCode: 0,
+                  stderr: errStr,
+                  stdout: outStr,
+                  reason: "invalid_json",
+                  retryable: false,
+                }),
+              );
+            }
+          },
+        );
+      });
+    },
+
+    spawnStream(args: readonly string[], spawnOptions: DwsSpawnOptions = {}): DwsStreamHandle {
+      const bin = cachedBinary ?? options.binary ?? "dws";
+      const child = spawn(bin, [...args], {
+        stdio: ["pipe", "pipe", "pipe"],
+        ...(spawnOptions.cwd ? { cwd: spawnOptions.cwd } : {}),
+      });
+
+      let exited = false;
+      let stopPromise: Promise<void> | undefined;
+
+      child.once("exit", () => {
+        exited = true;
+      });
+      child.once("error", () => {
+        exited = true;
+      });
+
+      const handle: DwsStreamHandle = {
+        stdout: child.stdout,
+        stderr: child.stderr,
+        get pid() {
+          return child.pid;
+        },
+        on(event: "exit" | "error", listener: (...listenerArgs: never[]) => void) {
+          child.on(event, listener as (...a: unknown[]) => void);
+          return handle;
+        },
+        once(event: "exit" | "error", listener: (...listenerArgs: never[]) => void) {
+          child.once(event, listener as (...a: unknown[]) => void);
+          return handle;
+        },
+        off(event: "exit" | "error", listener: (...listenerArgs: never[]) => void) {
+          child.off(event, listener as (...a: unknown[]) => void);
+          return handle;
+        },
+        stop(): Promise<void> {
+          if (exited || child.exitCode !== null || child.signalCode !== null) {
+            return Promise.resolve();
+          }
+          if (stopPromise) return stopPromise;
+          stopPromise = new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            child.once("exit", finish);
+            child.once("error", finish);
+            // Graceful stop only: close stdin and send SIGTERM. Never SIGKILL (it skips server unsubscribe).
+            try {
+              child.stdin.end();
+            } catch {}
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              finish();
+              return;
+            }
+            const timer = setTimeout(finish, stopTimeoutMs);
+            timer.unref();
+          });
+          return stopPromise;
+        },
+      };
+
+      return handle;
+    },
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+function extractJsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const direct = JSON.parse(text) as unknown;
+    if (isRecord(direct)) return direct;
+  } catch {}
+
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      const sliced = JSON.parse(text.slice(start, end + 1)) as unknown;
+      if (isRecord(sliced)) return sliced;
+    } catch {}
+  }
+  return undefined;
+}
