@@ -4,10 +4,8 @@ import {
   api,
   type BlockedSendContact,
   type DingRulesConfig,
-  type FollowUpUrgency,
   type OutboundDraft,
   type OutboundPolicyMode,
-  type ReplyWatch,
 } from "./api.ts";
 import { errorText, useI18n } from "./i18n.ts";
 import { PlatformIcon } from "./platforms.tsx";
@@ -27,6 +25,13 @@ import {
 } from "./ui.tsx";
 
 const INTERVAL_PRESETS = [1, 5, 15, 30, 60] as const;
+
+function splitCommaList(raw: string): string[] {
+  return raw
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 function RuleRow({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
   return (
@@ -51,10 +56,11 @@ export function DingRulesPanel({
 }) {
   const { t, locale } = useI18n();
   const [config, setConfig] = useState<DingRulesConfig | null>(null);
+  const [bannedWordsText, setBannedWordsText] = useState("");
+  const [ownerAliasesText, setOwnerAliasesText] = useState("");
   const [policies, setPolicies] = useState<Record<string, OutboundPolicyMode>>({});
   const [blocked, setBlocked] = useState<BlockedSendContact[]>([]);
   const [drafts, setDrafts] = useState<OutboundDraft[]>([]);
-  const [watches, setWatches] = useState<ReplyWatch[]>([]);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -65,8 +71,72 @@ export function DingRulesPanel({
   const [blockName, setBlockName] = useState("");
   const [blockPlatformId, setBlockPlatformId] = useState("");
   const [blockAliases, setBlockAliases] = useState("");
-  const [blockReason, setBlockReason] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const syncTextInputs = useCallback((cfg: DingRulesConfig) => {
+    setBannedWordsText(cfg.outbound.bannedWords.join(", "));
+    setOwnerAliasesText(cfg.triggers.ownerAliases.join(", "));
+  }, []);
+
+  /** Refresh live drafts, blacklist, and per-chat policies without clobbering unsaved rule edits. */
+  const loadAux = useCallback(async () => {
+    try {
+      const [safetyRes, draftRes] = await Promise.all([api.safety(agent.id), api.drafts(agent.id)]);
+      setPolicies(safetyRes.policies);
+      setBlocked(safetyRes.blocked);
+      setDrafts(draftRes.drafts);
+      onPendingChange?.(draftRes.pending);
+    } catch (e) {
+      setError(errorText(t, e));
+    }
+  }, [agent.id, onPendingChange, t]);
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const cfgRes = await api.dingConfig(agent.id);
+      setConfig(cfgRes.config);
+      syncTextInputs(cfgRes.config);
+      setDirty(false);
+      setError(null);
+    } catch (e) {
+      setError(errorText(t, e));
+    }
+  }, [agent.id, syncTextInputs, t]);
+
+  useEffect(() => {
+    void loadConfig();
+    void loadAux();
+    const timer = setInterval(() => void loadAux(), 5000);
+    return () => clearInterval(timer);
+  }, [loadConfig, loadAux]);
+
+  const patchConfig = (updater: (cur: DingRulesConfig) => DingRulesConfig) => {
+    setConfig((cur) => (cur ? updater(cur) : cur));
+    setDirty(true);
+    setSavedNotice(null);
+  };
+
+  const saveConfig = async () => {
+    if (!config) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const nextPayload: DingRulesConfig = {
+        ...config,
+        triggers: { ...config.triggers, ownerAliases: splitCommaList(ownerAliasesText) },
+        outbound: { ...config.outbound, bannedWords: splitCommaList(bannedWordsText) },
+      };
+      const res = await api.setDingConfig(agent.id, nextPayload);
+      setConfig(res.config);
+      syncTextInputs(res.config);
+      setDirty(false);
+      setSavedNotice(t("rules.saved"));
+    } catch (e) {
+      setError(errorText(t, e));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleExportPreset = async () => {
     setError(null);
@@ -94,56 +164,11 @@ export function DingRulesPanel({
       const parsed: unknown = JSON.parse(await file.text());
       const res = await api.importDingConfig(agent.id, parsed);
       setConfig(res.config);
+      syncTextInputs(res.config);
       setDirty(false);
       setSavedNotice(t("rules.imported"));
     } catch (err) {
       setError(err instanceof SyntaxError ? t("rules.importInvalid") : errorText(t, err));
-    }
-  };
-
-  const load = useCallback(async () => {
-    try {
-      const [cfgRes, safetyRes, draftRes, watchRes] = await Promise.all([
-        api.dingConfig(agent.id),
-        api.safety(agent.id),
-        api.drafts(agent.id),
-        api.replyWatches(agent.id),
-      ]);
-      setConfig(cfgRes.config);
-      setPolicies(safetyRes.policies);
-      setBlocked(safetyRes.blocked);
-      setDrafts(draftRes.drafts);
-      setWatches(watchRes.watches);
-      onPendingChange?.(draftRes.pending);
-      setError(null);
-    } catch (e) {
-      setError(errorText(t, e));
-    }
-  }, [agent.id, onPendingChange, t]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const patchConfig = (updater: (cur: DingRulesConfig) => DingRulesConfig) => {
-    setConfig((cur) => (cur ? updater(cur) : cur));
-    setDirty(true);
-    setSavedNotice(null);
-  };
-
-  const saveConfig = async () => {
-    if (!config) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const res = await api.setDingConfig(agent.id, config);
-      setConfig(res.config);
-      setDirty(false);
-      setSavedNotice(t("rules.saved"));
-    } catch (e) {
-      setError(errorText(t, e));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -153,7 +178,7 @@ export function DingRulesPanel({
     try {
       const body = draftEdits[draft.id] ?? draft.body;
       await api.approveDraft(agent.id, draft.id, { body, setChatAuto });
-      await load();
+      await loadAux();
     } catch (e) {
       setError(errorText(t, e));
     } finally {
@@ -166,7 +191,7 @@ export function DingRulesPanel({
     setError(null);
     try {
       await api.discardDraft(agent.id, draftId);
-      await load();
+      await loadAux();
     } catch (e) {
       setError(errorText(t, e));
     } finally {
@@ -178,21 +203,16 @@ export function DingRulesPanel({
     if (!blockName.trim()) return;
     setError(null);
     try {
-      const aliases = blockAliases
-        .split(/[,，\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const aliases = splitCommaList(blockAliases);
       await api.addBlockedContact(agent.id, {
         name: blockName.trim(),
         ...(blockPlatformId.trim() ? { platformId: blockPlatformId.trim() } : {}),
         ...(aliases.length ? { aliases } : {}),
-        ...(blockReason.trim() ? { reason: blockReason.trim() } : {}),
       });
       setBlockName("");
       setBlockPlatformId("");
       setBlockAliases("");
-      setBlockReason("");
-      await load();
+      await loadAux();
     } catch (e) {
       setError(errorText(t, e));
     }
@@ -202,7 +222,7 @@ export function DingRulesPanel({
     setError(null);
     try {
       await api.removeBlockedContact(agent.id, id);
-      await load();
+      await loadAux();
     } catch (e) {
       setError(errorText(t, e));
     }
@@ -218,16 +238,6 @@ export function DingRulesPanel({
     }
   };
 
-  const handleWatchAction = async (watchId: string, status: ReplyWatch["status"]) => {
-    setError(null);
-    try {
-      await api.updateReplyWatch(agent.id, watchId, { status });
-      await load();
-    } catch (e) {
-      setError(errorText(t, e));
-    }
-  };
-
   if (!config) {
     return (
       <div className="flex items-center gap-2 py-8 text-small text-ink3">
@@ -238,8 +248,13 @@ export function DingRulesPanel({
   }
 
   const pendingDrafts = drafts.filter((d) => d.status === "pending");
-  const activeWatches = watches.filter((w) => w.status === "watching");
-  const imChats = chats.filter((c) => c.platform !== "local");
+  const knownChatIds = new Set(chats.map((c) => c.id));
+  const imChats = [
+    ...chats.filter((c) => c.platform !== "local"),
+    ...Object.keys(policies)
+      .filter((id) => !knownChatIds.has(id))
+      .map((id) => ({ id, name: id, kind: "group" as const, platform: "dingtalk-personal" })),
+  ];
 
   return (
     <div className="flex flex-col gap-7">
@@ -353,40 +368,10 @@ export function DingRulesPanel({
               onChange={(e) => patchConfig((c) => ({ ...c, listen: { ...c.listen, workHoursOnly: e.target.checked } }))}
             />
           </RuleRow>
-          <RuleRow title={t("rules.extraMinutes")} sub={t("rules.extraMinutesSub")}>
-            <Select
-              value={String(config.extraSources.minutesIntervalMinutes)}
-              onChange={(e) =>
-                patchConfig((c) => ({
-                  ...c,
-                  extraSources: { ...c.extraSources, minutesIntervalMinutes: Number(e.target.value) },
-                }))
-              }
-            >
-              <option value="0">{t("rules.off")}</option>
-              <option value="30">{t("rules.intervalMin", { min: "30" })}</option>
-              <option value="60">{t("rules.interval1h")}</option>
-            </Select>
-          </RuleRow>
-          <RuleRow title={t("rules.extraTodo")} sub={t("rules.extraTodoSub")}>
-            <Select
-              value={String(config.extraSources.todoIntervalMinutes)}
-              onChange={(e) =>
-                patchConfig((c) => ({
-                  ...c,
-                  extraSources: { ...c.extraSources, todoIntervalMinutes: Number(e.target.value) },
-                }))
-              }
-            >
-              <option value="0">{t("rules.off")}</option>
-              <option value="30">{t("rules.intervalMin", { min: "30" })}</option>
-              <option value="60">{t("rules.interval1h")}</option>
-            </Select>
-          </RuleRow>
         </Group>
       </Section>
 
-      {/* 3. Triggers, Noise Filtering & Reply Watch */}
+      {/* 3. Triggers & Noise Filtering */}
       <Section title={t("rules.triggersTitle")}>
         <p className="mb-2.5 text-caption text-ink3">{t("rules.triggersNote")}</p>
         <Group>
@@ -420,15 +405,6 @@ export function DingRulesPanel({
               onChange={(e) => patchConfig((c) => ({ ...c, triggers: { ...c.triggers, atAll: e.target.checked } }))}
             />
           </RuleRow>
-          <RuleRow title={t("rules.triggerSmallGroup")} sub={t("rules.triggerSmallGroupSub")}>
-            <input
-              type="checkbox"
-              checked={config.triggers.smallGroupAuto}
-              onChange={(e) =>
-                patchConfig((c) => ({ ...c, triggers: { ...c.triggers, smallGroupAuto: e.target.checked } }))
-              }
-            />
-          </RuleRow>
           <RuleRow title={t("rules.ignoreAcks")} sub={t("rules.ignoreAcksSub")}>
             <input
               type="checkbox"
@@ -449,62 +425,23 @@ export function DingRulesPanel({
               <option value="48">48h</option>
             </Select>
           </RuleRow>
-          <RuleRow title={t("rules.replyWatchUrgency")} sub={t("rules.replyWatchUrgencySub")}>
-            <Select
-              value={config.replyWatch.defaultUrgency}
-              onChange={(e) =>
-                patchConfig((c) => ({
-                  ...c,
-                  replyWatch: { ...c.replyWatch, defaultUrgency: e.target.value as FollowUpUrgency },
-                }))
-              }
-            >
-              <option value="off">{t("rules.off")}</option>
-              <option value="urgent">{t("rules.urgencyUrgent")}</option>
-              <option value="normal">{t("rules.urgencyNormal")}</option>
-              <option value="low">{t("rules.urgencyLow")}</option>
-            </Select>
-          </RuleRow>
-          <RuleRow title={t("rules.watchdogWrapup")} sub={t("rules.watchdogWrapupSub")}>
-            <input
-              type="checkbox"
-              checked={config.watchdog.enabled}
-              onChange={(e) => patchConfig((c) => ({ ...c, watchdog: { ...c.watchdog, enabled: e.target.checked } }))}
-            />
-          </RuleRow>
         </Group>
-        {activeWatches.length > 0 ? (
-          <div className="mt-2 flex flex-col gap-2">
-            <p className="text-caption font-medium text-ink2">
-              {t("rules.activeWatches", { count: String(activeWatches.length) })}
-            </p>
-            {activeWatches.map((w) => (
-              <div
-                key={w.id}
-                className="flex items-center justify-between gap-3 rounded-card border border-line bg-card px-3 py-2 text-small"
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-medium text-ink">
-                    {w.chatName || w.chatId}
-                    {w.targetName ? ` · ${w.targetName}` : ""}
-                  </div>
-                  <div className="truncate text-caption text-ink3">{w.summary}</div>
-                </div>
-                <div className="flex shrink-0 gap-1.5">
-                  <Button small onClick={() => void handleWatchAction(w.id, "completed")}>
-                    {t("rules.watchDone")}
-                  </Button>
-                  <Button small variant="danger" onClick={() => void handleWatchAction(w.id, "cancelled")}>
-                    {t("rules.watchCancel")}
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
+        <div className="mt-3">
+          <Field label={t("rules.ownerAliases")} hint={t("rules.ownerAliasesHint")}>
+            <Input
+              value={ownerAliasesText}
+              placeholder={t("rules.ownerAliasesPlaceholder")}
+              onChange={(e) => {
+                setOwnerAliasesText(e.target.value);
+                setDirty(true);
+                setSavedNotice(null);
+              }}
+            />
+          </Field>
+        </div>
       </Section>
 
-      {/* 4. Outbound Safety, Blacklist & Per-Chat Policy */}
+      {/* 4. Outbound Safety & Style */}
       <Section title={t("rules.safetyTitle")}>
         <p className="mb-2.5 text-caption text-ink3">{t("rules.safetyNote")}</p>
         <Group>
@@ -568,25 +505,27 @@ export function DingRulesPanel({
               onChange={(e) => patchConfig((c) => ({ ...c, outbound: { ...c.outbound, aiTag: e.target.checked } }))}
             />
           </RuleRow>
+          <RuleRow title={t("rules.preferQuoteReply")} sub={t("rules.preferQuoteReplySub")}>
+            <input
+              type="checkbox"
+              checked={config.outbound.preferQuoteReply}
+              onChange={(e) =>
+                patchConfig((c) => ({ ...c, outbound: { ...c.outbound, preferQuoteReply: e.target.checked } }))
+              }
+            />
+          </RuleRow>
         </Group>
 
         <div className="mt-3 flex flex-col gap-3">
           <Field label={t("rules.bannedWords")} hint={t("rules.bannedWordsHint")}>
             <Input
-              value={config.outbound.bannedWords.join(", ")}
+              value={bannedWordsText}
               placeholder={t("rules.bannedWordsPlaceholder")}
-              onChange={(e) =>
-                patchConfig((c) => ({
-                  ...c,
-                  outbound: {
-                    ...c.outbound,
-                    bannedWords: e.target.value
-                      .split(/[,，\n]+/)
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  },
-                }))
-              }
+              onChange={(e) => {
+                setBannedWordsText(e.target.value);
+                setDirty(true);
+                setSavedNotice(null);
+              }}
             />
           </Field>
           <Field label={t("rules.styleHint")} hint={t("rules.styleHintHint")}>
@@ -674,11 +613,7 @@ export function DingRulesPanel({
             {imChats.map((chat) => {
               const mode =
                 policies[chat.id] ??
-                (chat.platform === "dingtalk-personal"
-                  ? chat.kind === "dm"
-                    ? config.outbound.defaultNewDmMode
-                    : config.outbound.defaultNewGroupMode
-                  : "auto");
+                (chat.kind === "dm" ? config.outbound.defaultNewDmMode : config.outbound.defaultNewGroupMode);
               return (
                 <RuleRow
                   key={chat.id}

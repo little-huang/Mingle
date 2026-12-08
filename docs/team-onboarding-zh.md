@@ -8,7 +8,7 @@
 
 ## 第一步：安装软件
 
-- **macOS**：双击 `Mingle Ding.dmg`，把 **Mingle Ding** 拖进「应用程序」文件夹后打开（菜单栏会出现图标，可与官方原版 Mingle 共存）。
+- **macOS**：双击 `Mingle Ding.dmg`，把 **Mingle Ding** 拖进「应用程序」文件夹后打开（默认数据目录为 `~/.mingle`；如需与官方原版 Mingle 隔离共存，启动前设置独立环境变量 `MINGLE_HOME=~/.mingle-ding`）。
 - **Windows**：运行安装包；若系统提示未签名，点「更多信息 → 仍要运行」。
 - **从源码直接跑**（适合研发同事）：
   ```sh

@@ -419,13 +419,14 @@ export function shouldChaseReplyWatch(input: {
   return input.chaseCount < input.maxChases ? "chase" : "escalate";
 }
 
-/** Find any banned words appearing in outbound message text. */
+/** Find any banned words appearing in outbound message text (case-insensitive). */
 export function findBannedWords(text: string, bannedWords: readonly string[]): string[] {
   if (!text || !bannedWords.length) return [];
+  const lower = text.toLowerCase();
   const hits: string[] = [];
   for (const raw of bannedWords) {
     const word = raw.trim();
-    if (word && text.includes(word)) hits.push(word);
+    if (word && lower.includes(word.toLowerCase())) hits.push(word);
   }
   return hits;
 }
@@ -471,7 +472,10 @@ export function parseRulesPreset(raw: unknown, current: DingRulesConfig): DingRu
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
   const source =
-    record.schema === RULES_PRESET_SCHEMA && record.config && typeof record.config === "object"
+    record.schema === RULES_PRESET_SCHEMA &&
+    record.config &&
+    typeof record.config === "object" &&
+    !Array.isArray(record.config)
       ? record.config
       : record.listen || record.triggers || record.noise || record.outbound || record.replyWatch
         ? record

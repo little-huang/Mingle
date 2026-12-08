@@ -321,6 +321,13 @@ const en = {
   "dingtalk-personal.connectHint": "New groups default to Draft Approval mode so nothing is sent before you review it.",
   "dingtalk-personal.done":
     "Connected. Open Rules & Drafts to pick listening cadence, blacklist, and auto-reply groups.",
+  "dingtalk-personal.qr3":
+    "Connected to your DingTalk account. New groups default to Draft Approval mode in Rules & Drafts.",
+  "rules.ownerAliases": "Extra @ aliases (nickname / flower name)",
+  "rules.ownerAliasesHint": "Comma-separated names that also count as @-ing you in groups.",
+  "rules.ownerAliasesPlaceholder": "e.g. nickname, flower name",
+  "rules.preferQuoteReply": "Prefer quote-reply for plain text",
+  "rules.preferQuoteReplySub": "Quote the original message when replying without mentions or files.",
   "imessage.intro":
     "{name} uses your own iMessage on this Mac. Text yourself from your iPhone or this Mac and it answers in that chat. It never reads or answers anyone else's messages.",
   "imessage.check.signed_in": "Sign in to iMessage in Messages",
@@ -1360,6 +1367,12 @@ const zh: Record<MessageKey, string> = {
   "dingtalk-personal.how.dws_logged_in": "点击「钉钉扫码登录 DWS」，用手机钉钉扫码确认即可。",
   "dingtalk-personal.connectHint": "新加入的群默认进入「先出草稿确认」模式，审核满意后再按群开自动。",
   "dingtalk-personal.done": "已连接。可到「规则与草稿」页设置监听时长（1分/5分/1小时）、禁发黑名单和自动回复群。",
+  "dingtalk-personal.qr3": "已绑定你的钉钉个人号。新群默认进入「先草稿确认」模式，可在「规则与草稿」页调整。",
+  "rules.ownerAliases": "额外 @ 别名 / 花名",
+  "rules.ownerAliasesHint": "多个用逗号隔开，群里 @ 这些名字也会触发响应。",
+  "rules.ownerAliasesPlaceholder": "例如：花名、昵称",
+  "rules.preferQuoteReply": "纯文本回复优先引用原消息",
+  "rules.preferQuoteReplySub": "无 @ 和附件时用钉钉引用回复原消息，上下文更清晰。",
   "imessage.intro":
     "{name} 用的是这台 Mac 上你自己的 iMessage。在 iPhone 或这台 Mac 上给自己发消息，它就在这个对话里回复你。别人发来的消息它不会读，也不会回。",
   "imessage.check.signed_in": "在「信息」里登录 iMessage",

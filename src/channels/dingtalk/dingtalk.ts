@@ -364,8 +364,10 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
       const connectOnce = client.connect.bind(client);
       let closed = false;
       let retryMs = 1_000;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
       let attemptSince: number | undefined;
       client.connect = async () => {
+        if (closed) return;
         const started = Date.now();
         attemptSince = started;
         clearInterval(client.heartbeatIntervallId);
@@ -375,7 +377,11 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
         } catch (error) {
           if (closed || attemptSince !== started) return;
           console.error(`dingtalk stream reconnect failed, retrying in ${retryMs / 1000}s:`, error);
-          setTimeout(() => void client.connect(), retryMs);
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            if (!closed) void client.connect();
+          }, retryMs);
           retryMs = Math.min(retryMs * 2, 60_000);
         } finally {
           if (attemptSince === started) attemptSince = undefined;
@@ -697,6 +703,8 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
 
         async close() {
           closed = true;
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
           clearInterval(watchdog);
           client.disconnect();
         },

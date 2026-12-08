@@ -45,6 +45,8 @@ export interface OutboundEvalInput {
   readonly chatKind: ChatKind;
   readonly chatName: string | null;
   readonly peerId: string | null;
+  /** Additional known display names/aliases for a DM peer (from the contacts table). */
+  readonly peerNames?: readonly string[] | undefined;
   readonly policy: OutboundPolicyMode;
   readonly text: string;
   readonly unmatchedMentions: readonly string[];
@@ -55,6 +57,8 @@ export interface OutboundEvalInput {
   readonly config: DingRulesConfig;
   /** True only when an owner explicitly approved an existing draft. Hard blocks still apply. */
   readonly bypassDraft?: boolean;
+  /** True for system notices: hard blocks still apply, but draft and plain-@ checks are skipped. */
+  readonly isNotice?: boolean;
 }
 
 function blockedNameTerms(contact: BlockedSendContact): string[] {
@@ -89,7 +93,14 @@ export function evaluateOutbound(input: OutboundEvalInput): OutboundDecision {
 
   if (input.blockedContacts.length > 0) {
     if (input.chatKind === "dm") {
-      const hit = matchesBlocked({ id: input.peerId, name: input.chatName }, input.blockedContacts);
+      const namesToCheck = [input.chatName, ...(input.peerNames ?? [])].filter(
+        (n): n is string => typeof n === "string" && n.trim().length > 0,
+      );
+      const idHit = matchesBlocked({ id: input.peerId, name: null }, input.blockedContacts);
+      const nameHit = namesToCheck
+        .map((n) => matchesBlocked({ id: null, name: n }, input.blockedContacts))
+        .find((h) => h !== undefined);
+      const hit = idHit ?? nameHit;
       if (hit) {
         return {
           kind: "block",
@@ -133,7 +144,12 @@ export function evaluateOutbound(input: OutboundEvalInput): OutboundDecision {
     };
   }
 
-  if (input.config.outbound.blockPlainAt && input.chatKind !== "dm" && input.unmatchedMentions.length > 0) {
+  if (
+    !input.isNotice &&
+    input.config.outbound.blockPlainAt &&
+    input.chatKind !== "dm" &&
+    input.unmatchedMentions.length > 0
+  ) {
     return {
       kind: "block",
       code: "blocked_plain_at",
@@ -142,7 +158,7 @@ export function evaluateOutbound(input: OutboundEvalInput): OutboundDecision {
     };
   }
 
-  if (!input.bypassDraft && input.policy === "draft") {
+  if (!input.isNotice && !input.bypassDraft && input.policy === "draft") {
     return { kind: "draft", reason: "chat_policy" };
   }
 

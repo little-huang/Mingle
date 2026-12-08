@@ -890,13 +890,17 @@ export class AgentRuntime {
     const changed = this.sessionSignIn !== key;
     this.sessionSignIn = key;
     this.deps.onSession(key, changed);
+    const baseRole = readRole(this.deps.homeDir);
+    const { config: dingCfg, explicit: hasDingCfg } = this.deps.store.dingConfig(agent.id);
+    const styleHint = hasDingCfg ? dingCfg.outbound.styleHint.trim() : "";
+    const roleWithStyle = styleHint ? `${baseRole}\n\n${styleHint}`.trim() : baseRole;
     const session = await this.deps.harness.open(
       {
         harness: agent.harness,
         model: agent.model,
         cwd: this.deps.homeDir,
         resume: fresh ? null : agent.sessionId,
-        appendSystemPrompt: renderManual(agent.name, readRole(this.deps.homeDir), process.platform, Object.keys(own)),
+        appendSystemPrompt: renderManual(agent.name, roleWithStyle, process.platform, Object.keys(own)),
         // Mingle's own variables win over the agent's; agent variables win over global proxy defaults.
         env: { ...this.deps.baseEnv?.(), ...own, ...this.deps.env() },
       },

@@ -392,7 +392,11 @@ export class Mingle {
       mkdirSync(dir, { recursive: true });
     }
     this.store = new Store(options.paths.db);
-    this.replies = new LiveReplies((line) => this.log(line));
+    this.replies = new LiveReplies(
+      (line) => this.log(line),
+      Date.now,
+      (agentId, chatId) => this.outbox.canEmitLive(agentId, chatId),
+    );
     this.outbox = new Outbox(
       this.store,
       (id) => this.live.get(id),
@@ -1813,6 +1817,10 @@ export class Mingle {
                 ...credentials,
                 listenMode: cfg.listen.mode,
                 pollIntervalMs: String(cfg.listen.intervalMinutes * 60_000),
+                fallbackToPoll: String(cfg.listen.fallbackToPoll),
+                aiTag: String(cfg.outbound.aiTag),
+                preferQuoteReply: String(cfg.outbound.preferQuoteReply),
+                ownerAliases: JSON.stringify(cfg.triggers.ownerAliases),
               };
             })()
           : credentials;
@@ -1976,12 +1984,23 @@ export class Mingle {
     for (const conn of this.store.connections(agentId)) {
       const live = this.live.get(conn.id) as
         | (ChannelConnection & {
-            updateListenConfig?: (c: { mode: "stream" | "poll"; pollIntervalMs: number }) => void;
+            updateListenConfig?: (c: {
+              mode: "stream" | "poll";
+              pollIntervalMs: number;
+              fallbackToPoll?: boolean;
+              aiTag?: boolean;
+              preferQuoteReply?: boolean;
+              ownerAliases?: readonly string[];
+            }) => void;
           })
         | undefined;
       live?.updateListenConfig?.({
         mode: next.listen.mode,
         pollIntervalMs: next.listen.intervalMinutes * 60_000,
+        fallbackToPoll: next.listen.fallbackToPoll,
+        aiTag: next.outbound.aiTag,
+        preferQuoteReply: next.outbound.preferQuoteReply,
+        ownerAliases: next.triggers.ownerAliases,
       });
     }
     return next;
@@ -2048,6 +2067,10 @@ export class Mingle {
       : undefined;
     const replyTo = quoted?.id ?? null;
     const atAllHit = applyDingRules && dingCfg.triggers.atAll && /@所有人|@all\b/i.test(inbound.text);
+    const aliasHit =
+      applyDingRules &&
+      dingCfg.triggers.atMe &&
+      dingCfg.triggers.ownerAliases.some((a) => a.trim() && inbound.text.includes(`@${a.trim()}`));
     const noiseSuppressed =
       applyDingRules &&
       !owner &&
@@ -2055,21 +2078,32 @@ export class Mingle {
         isStaleMessage(inbound.sentAt, Date.now(), dingCfg.noise.staleHours) ||
         (dingCfg.listen.workHoursOnly &&
           !isWithinWorkHours(new Date(), dingCfg.listen.workDays, dingCfg.listen.workWindows)));
+    // Split DM / @mention / quote-reply checks so each Ding trigger toggle works independently.
+    const dmBlocked = chat.kind === "dm" && applyDingRules && !owner && !dingCfg.triggers.directMessage;
+    const isQuote =
+      quoted?.direction === "out" ||
+      (chat.kind !== "dm" && inbound.replyTo !== undefined && inbound.addressedToBot && inbound.mentioned === false);
+    const isMention =
+      inbound.mentioned === true ||
+      aliasHit ||
+      (chat.kind !== "dm" && inbound.mentioned === undefined && inbound.addressedToBot && !isQuote);
+    const groupAddressed = applyDingRules
+      ? (isMention && dingCfg.triggers.atMe) ||
+        (isQuote && dingCfg.triggers.quoteMe) ||
+        atAllHit ||
+        (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined)
+      : inbound.addressedToBot ||
+        quoted?.direction === "out" ||
+        (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined);
     // A message from before the bot joined is the group's past: kept for reading, never answered.
     const decision =
-      inbound.earlier || noiseSuppressed
+      inbound.earlier || noiseSuppressed || dmBlocked
         ? "background"
         : trigger({
-            dm: chat.kind === "dm" && (!applyDingRules || dingCfg.triggers.directMessage),
+            dm: chat.kind === "dm",
             bot,
-            // A reply to something the agent said is addressed to it, even where the platform does not say so;
-            // so is what people say next in a thread that is one conversation, once the agent spoke there.
-            addressed:
-              (inbound.addressedToBot && (!applyDingRules || dingCfg.triggers.atMe || dingCfg.triggers.quoteMe)) ||
-              atAllHit ||
-              quoted?.direction === "out" ||
-              (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined),
-            mentioned: inbound.mentioned ?? (chat.kind !== "dm" && inbound.addressedToBot),
+            addressed: chat.kind === "dm" ? true : groupAddressed,
+            mentioned: isMention || (inbound.mentioned ?? (chat.kind !== "dm" && inbound.addressedToBot)),
             hops: this.botHops.hops(chat.id),
           });
     const triggers = decision === "wake";
@@ -2182,6 +2216,7 @@ export class Mingle {
         this.replies.open({
           messageId: message.id,
           agentId: connection.agentId,
+          chatId: chat.id,
           scope: lineScope(line.id),
           platform: connection.platform,
           chat: inbound.chat,
@@ -2199,6 +2234,7 @@ export class Mingle {
       this.replies.open({
         messageId: message.id,
         agentId: connection.agentId,
+        chatId: chat.id,
         platform: connection.platform,
         chat: inbound.chat,
         platformMessageId: inbound.platformId,
@@ -2807,6 +2843,7 @@ export class Mingle {
     this.replies.open({
       messageId: message.id,
       agentId,
+      chatId: chat.id,
       platform: connection.platform,
       chat: { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) },
       platformMessageId: message.platformId,

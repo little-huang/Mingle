@@ -1741,7 +1741,7 @@ export function createApi(mingle: Mingle): Hono<Env> {
   app.get("/v1/admin/agents/:id/ding-config/export", (c) => {
     const agent = mingle.agent(c.req.param("id"));
     const { config } = store.dingConfig(agent.id);
-    return c.json(exportSanitizedPreset(config, agent.name));
+    return c.json(exportSanitizedPreset(config));
   });
 
   app.post("/v1/admin/agents/:id/ding-config/import", async (c) => {
@@ -1790,6 +1790,7 @@ export function createApi(mingle: Mingle): Hono<Env> {
       aliases,
       reason: typeof body.reason === "string" ? body.reason : null,
     });
+    mingle.outbox.clearMemberCache();
     return c.json(entry, 201);
   });
 
@@ -1797,6 +1798,7 @@ export function createApi(mingle: Mingle): Hono<Env> {
     const agent = mingle.agent(c.req.param("id"));
     const removed = store.removeBlockedSendContact(agent.id, c.req.param("blockId"));
     if (!removed) throw notFound("blocked_contact", c.req.param("blockId"));
+    mingle.outbox.clearMemberCache();
     return c.json({ ok: true });
   });
 

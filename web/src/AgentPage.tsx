@@ -110,10 +110,21 @@ export const AgentPage = memo(function AgentPage({
   const [tab, setTab] = useState<Tab>(() => requestedTab?.tab ?? "activity");
   const [pendingDrafts, setPendingDrafts] = useState(0);
   useEffect(() => {
-    void api
-      .drafts(agent.id, "pending")
-      .then((res) => setPendingDrafts(res.pending))
-      .catch(() => {});
+    let active = true;
+    const pull = () => {
+      void api
+        .drafts(agent.id, "pending")
+        .then((res) => {
+          if (active) setPendingDrafts(res.pending);
+        })
+        .catch(() => {});
+    };
+    pull();
+    const timer = setInterval(pull, 5000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   }, [agent.id]);
   const connectionsRef = useRef<HTMLElement>(null);
   const handoffRef = useRef<HTMLDivElement>(null);

@@ -54,6 +54,7 @@ export class Outbox {
   /** Whether the harness only queued a message behind the agent's running turn (unseen so far). */
   private readonly queued: (agentId: string, messageId: string) => boolean;
   private readonly memberCache = new Map<string, { readonly members: readonly Sender[]; readonly at: number }>();
+  private readonly approvingDrafts = new Set<string>();
 
   constructor(
     store: Store,
@@ -99,40 +100,14 @@ export class Outbox {
         : { mentions: [], mentioned: [], unmatched: [] };
     let ref: ChatRef = { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) };
 
-    // Outbound safety & draft approval gate (single boundary for all IM platforms; skipped for built-in local chat & notices).
-    if (connection.platform !== "local" && !request.notice) {
-      const { config, explicit } = store.dingConfig(agentId);
-      const explicitPolicy = store.chatOutboundPolicy(chat.id);
-      const isPersonal = (connection.platform as string) === "dingtalk-personal";
-      const policy: OutboundPolicyMode =
-        explicitPolicy ??
-        (isPersonal
-          ? chat.kind === "dm"
-            ? config.outbound.defaultNewDmMode
-            : config.outbound.defaultNewGroupMode
-          : "auto");
-      const blockedContacts = store.blockedSendContacts(agentId);
-      let members: readonly Sender[] | undefined;
-      let membersVerified = false;
-      if (blockedContacts.length > 0 && chat.kind !== "dm") {
-        const verified = await this.verifyGroupMembers(chat.id, ref, live);
-        members = verified.members;
-        membersVerified = verified.verified;
-      }
-      const effectiveConfig =
-        explicit || isPersonal ? config : { ...config, outbound: { ...config.outbound, blockPlainAt: false } };
-      const decision = evaluateOutbound({
-        chatKind: chat.kind,
-        chatName: chat.name,
-        peerId: chat.peerId,
-        policy,
+    // Outbound safety & draft approval gate (single boundary for all IM platforms; skipped only for built-in local chat).
+    // Hard blocks (nosend/exclude/blacklist/banned words) apply even to notices and draft approvals.
+    if (connection.platform !== "local") {
+      const decision = await this.evaluateChatOutbound(agentId, chat, connection.platform, live, ref, {
         text,
         unmatchedMentions: found.unmatched,
-        blockedContacts,
-        members,
-        membersVerified,
-        config: effectiveConfig,
         bypassDraft: Boolean(request.bypassDraft),
+        isNotice: Boolean(request.notice),
       });
       if (decision.kind === "block") {
         throw new MingleError(decision.code, decision.detail, 403);
@@ -148,7 +123,6 @@ export class Outbox {
           inThread: request.inThread ?? null,
           inChat: Boolean(request.inChat),
         });
-        this.markAnswered(agentId, chat.id, quoted, found.mentions);
         return {
           messages: [],
           state: "draft",
@@ -267,6 +241,33 @@ export class Outbox {
     return report("sent");
   }
 
+  /** Clear cached group rosters (call when blacklist entries change). */
+  clearMemberCache(): void {
+    this.memberCache.clear();
+  }
+
+  /**
+   * Whether Mingle may immediately emit live cards, reactions, or status notes into this chat
+   * (false for nosend, exclude, draft chats, or chats matching a blacklisted member).
+   */
+  async canEmitLive(agentId: string, chatId: string): Promise<boolean> {
+    const chat = this.store.agentChat(agentId, chatId);
+    if (!chat) return false;
+    const connection = this.store.connection(chat.connectionId);
+    if (!connection) return false;
+    if (connection.platform === "local") return true;
+    const live = this.live(chat.connectionId);
+    if (!live) return false;
+    const ref: ChatRef = { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) };
+    const decision = await this.evaluateChatOutbound(agentId, chat, connection.platform, live, ref, {
+      text: "",
+      unmatchedMentions: [],
+      bypassDraft: false,
+      isNotice: false,
+    });
+    return decision.kind === "allow";
+  }
+
   /** Approve a pending outbound draft (with optional edited text), still enforcing all hard safety blocks. */
   async approveDraft(
     agentId: string,
@@ -278,20 +279,29 @@ export class Outbox {
     if (draft.status !== "pending") {
       throw new MingleError("draft_already_resolved", `draft ${draftId} is already ${draft.status}`, 409);
     }
-    const text = (editedBody ?? draft.body).trim();
-    const report = await this.send(agentId, {
-      chatId: draft.chatId,
-      text,
-      replyTo: draft.replyTo ?? undefined,
-      files: draft.files.length ? draft.files : undefined,
-      lineTaskId: draft.lineTaskId ?? undefined,
-      inThread: draft.inThread ?? undefined,
-      inChat: draft.inChat || undefined,
-      bypassDraft: true,
-    });
-    const firstId = report.messages[0]?.id ?? null;
-    this.store.resolveDraft(draft.id, "sent", firstId, text);
-    return { draft: this.store.draft(draft.id) as OutboundDraft, report };
+    if (this.approvingDrafts.has(draftId)) {
+      throw new MingleError("draft_already_resolving", `draft ${draftId} is already being sent`, 409);
+    }
+    this.approvingDrafts.add(draftId);
+    try {
+      const text = (editedBody ?? draft.body).trim();
+      const report = await this.send(agentId, {
+        chatId: draft.chatId,
+        text,
+        replyTo: draft.replyTo ?? undefined,
+        files: draft.files.length ? draft.files : undefined,
+        lineTaskId: draft.lineTaskId ?? undefined,
+        inThread: draft.inThread ?? undefined,
+        inChat: draft.inChat || undefined,
+        bypassDraft: true,
+      });
+      // Resolve as sent for both "sent" and "uncertain" so an uncertain delivery is never double-sent.
+      const firstId = report.messages[0]?.id ?? null;
+      this.store.resolveDraft(draft.id, "sent", firstId, text);
+      return { draft: this.store.draft(draft.id) as OutboundDraft, report };
+    } finally {
+      this.approvingDrafts.delete(draftId);
+    }
   }
 
   /** Discard a pending outbound draft without sending it. */
@@ -305,24 +315,112 @@ export class Outbox {
     return this.store.draft(draft.id) as OutboundDraft;
   }
 
+  private async evaluateChatOutbound(
+    agentId: string,
+    chat: NonNullable<ReturnType<Store["agentChat"]>>,
+    platform: string,
+    live: ChannelConnection,
+    ref: ChatRef,
+    opts: {
+      readonly text: string;
+      readonly unmatchedMentions: readonly string[];
+      readonly bypassDraft: boolean;
+      readonly isNotice: boolean;
+    },
+  ) {
+    const { config, explicit } = this.store.dingConfig(agentId);
+    const explicitPolicy = this.store.chatOutboundPolicy(chat.id);
+    const isPersonal = platform === "dingtalk-personal";
+    const policy: OutboundPolicyMode =
+      explicitPolicy ??
+      (isPersonal || explicit
+        ? chat.kind === "dm"
+          ? config.outbound.defaultNewDmMode
+          : config.outbound.defaultNewGroupMode
+        : "auto");
+    const blockedContacts = this.store.blockedSendContacts(agentId);
+    let members: readonly Sender[] | undefined;
+    let membersVerified = false;
+    if (blockedContacts.length > 0 && chat.kind !== "dm") {
+      const verified = await this.verifyGroupMembers(chat, ref, live);
+      members = verified.members;
+      membersVerified = verified.verified;
+    }
+    const peerNames: string[] = [];
+    if (blockedContacts.length > 0 && chat.kind === "dm") {
+      const contact = chat.peerId ? this.store.contactByPlatformId(chat.connectionId, chat.peerId) : undefined;
+      for (const n of [contact?.name, contact?.alias, contact?.personName]) {
+        if (n) peerNames.push(n);
+      }
+      // Also check recent inbound sender names in this DM in case contact was not updated yet.
+      for (const m of this.store.chatMessages(chat.id, 10)) {
+        if (m.direction === "in" && m.senderName) peerNames.push(m.senderName);
+      }
+    }
+    const effectiveConfig =
+      explicit || isPersonal ? config : { ...config, outbound: { ...config.outbound, blockPlainAt: false } };
+    return evaluateOutbound({
+      chatKind: chat.kind,
+      chatName: chat.name,
+      peerId: chat.peerId,
+      peerNames,
+      policy,
+      text: opts.text,
+      unmatchedMentions: opts.unmatchedMentions,
+      blockedContacts,
+      members,
+      membersVerified,
+      config: effectiveConfig,
+      bypassDraft: opts.bypassDraft,
+      isNotice: opts.isNotice,
+    });
+  }
+
   private async verifyGroupMembers(
-    chatId: string,
+    chat: NonNullable<ReturnType<Store["agentChat"]>>,
     ref: ChatRef,
     live: ChannelConnection,
   ): Promise<{ readonly members: readonly Sender[]; readonly verified: boolean }> {
-    const cached = this.memberCache.get(chatId);
+    // For threads, verify membership of the parent group.
+    const targetChat = chat.kind === "thread" && chat.parentId ? (this.store.chat(chat.parentId) ?? chat) : chat;
+    const targetRef: ChatRef =
+      targetChat.id === chat.id
+        ? ref
+        : {
+            platformId: targetChat.platformId,
+            kind: targetChat.kind,
+            ...(targetChat.name ? { name: targetChat.name } : {}),
+          };
+    const cached = this.memberCache.get(targetChat.id);
     if (cached && Date.now() - cached.at < MEMBER_CACHE_TTL_MS) {
       return { members: cached.members, verified: true };
     }
     if (!live.capabilities().listMembers) {
-      return { members: [], verified: false };
+      // Even when platform cannot list all members, still check known speakers in THIS chat against the blacklist.
+      const known: Sender[] = this.store
+        .mentionCandidates(targetChat)
+        .filter((c) => c.spoke)
+        .map((c) => ({
+          id: c.platformId,
+          name: c.personName || c.alias || c.name || "",
+          isBot: c.isBot,
+        }));
+      return { members: known, verified: false };
     }
     try {
-      const members = await live.listMembers(ref);
-      this.memberCache.set(chatId, { members, at: Date.now() });
+      const members = await live.listMembers(targetRef);
+      this.memberCache.set(targetChat.id, { members, at: Date.now() });
       return { members, verified: true };
     } catch {
-      return { members: [], verified: false };
+      const known: Sender[] = this.store
+        .mentionCandidates(targetChat)
+        .filter((c) => c.spoke)
+        .map((c) => ({
+          id: c.platformId,
+          name: c.personName || c.alias || c.name || "",
+          isBot: c.isBot,
+        }));
+      return { members: known, verified: false };
     }
   }
 

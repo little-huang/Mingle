@@ -197,5 +197,74 @@ describe("outbound safety, blacklist cascading, and draft approval", () => {
 
     const bad = await admin("POST", `/v1/admin/agents/${agentId}/ding-config/import`, { invalid: true });
     expect(bad.status).toBe(400);
+    const badArr = await admin("POST", `/v1/admin/agents/${agentId}/ding-config/import`, {
+      schema: "mingle-ding-rules/v1",
+      config: [],
+    });
+    expect(badArr.status).toBe(400);
+  });
+
+  it("blocks name-only DM blacklist, suppresses live cards/notices in nosend/blacklisted chats, and enforces trigger toggles", async () => {
+    const inputs: string[] = [];
+    current = await rig(
+      async (t) => {
+        inputs.push(t.input);
+      },
+      { live: true },
+    );
+    const { mingle, channel, agentId, admin } = current;
+
+    // Name-only blacklist entry (no platformId): must still block DM whose chat.name is null via contacts table.
+    await admin("POST", `/v1/admin/agents/${agentId}/blocked-contacts`, { name: "SensitiveBoss" });
+    channel.receive({
+      text: "hello",
+      chat: { platformId: "dm_vip", kind: "dm" },
+      sender: { id: "u_vip_99", name: "SensitiveBoss", isBot: false },
+    });
+    await until(() => mingle.store.agentChats(agentId).some((c) => c.platformId === "dm_vip"));
+    const dmChat = mingle.store.agentChats(agentId).find((c) => c.platformId === "dm_vip");
+    if (!dmChat) throw new Error("expected dm_vip chat");
+
+    // LiveReplies must NOT open any live card or react in a blacklisted chat.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(channel.lives).toHaveLength(0);
+
+    // Outbox blocks both regular send and notice: true in blacklisted DM.
+    await expect(mingle.outbox.send(agentId, { chatId: dmChat.id, text: "Reply" })).rejects.toMatchObject({
+      code: "blocked_by_member",
+    });
+    await expect(
+      mingle.outbox.send(agentId, { chatId: dmChat.id, text: "Notice", notice: true }),
+    ).rejects.toMatchObject({ code: "blocked_by_member" });
+    expect(channel.sent).toHaveLength(0);
+
+    // Case-insensitive banned word check + directMessage=false trigger toggle.
+    await admin("PUT", `/v1/admin/agents/${agentId}/ding-config`, {
+      triggers: { directMessage: false, atMe: false, quoteMe: true },
+      outbound: { bannedWords: ["SecretWord"], defaultNewGroupMode: "auto", defaultNewDmMode: "auto" },
+    });
+    channel.receive({
+      text: "dm should not wake",
+      chat: { platformId: "dm_other", kind: "dm" },
+      sender: { id: "u_other", name: "OtherUser", isBot: false },
+    });
+    channel.receive({
+      text: "@Alex mention should not wake",
+      chat: { platformId: "g_trig", kind: "group", name: "TrigGroup" },
+      sender: { id: "u_other", name: "OtherUser", isBot: false },
+      addressedToBot: true,
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(inputs.some((s) => s.includes("dm should not wake"))).toBe(false);
+    expect(inputs.some((s) => s.includes("mention should not wake"))).toBe(false);
+
+    const trigChat = mingle.store.agentChats(agentId).find((c) => c.platformId === "g_trig");
+    if (!trigChat) throw new Error("expected g_trig chat");
+    // Remove blacklist to test case-insensitive banned word directly.
+    const safety = (await admin("GET", `/v1/admin/agents/${agentId}/safety`)).json as { blocked: { id: string }[] };
+    for (const b of safety.blocked) await admin("DELETE", `/v1/admin/agents/${agentId}/blocked-contacts/${b.id}`);
+    await expect(
+      mingle.outbox.send(agentId, { chatId: trigChat.id, text: "contains secretword here" }),
+    ).rejects.toMatchObject({ code: "blocked_banned_word" });
   });
 });

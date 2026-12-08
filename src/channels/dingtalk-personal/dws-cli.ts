@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import { existsSync, constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -362,7 +362,16 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
     },
 
     spawnStream(args: readonly string[], spawnOptions: DwsSpawnOptions = {}): DwsStreamHandle {
-      const bin = cachedBinary ?? options.binary ?? "dws";
+      const bin =
+        cachedBinary ??
+        options.binary ??
+        [
+          process.env.DWS_BIN?.trim(),
+          join(homedir(), ".local", "bin", process.platform === "win32" ? "dws.exe" : "dws"),
+          "/opt/homebrew/bin/dws",
+          "/usr/local/bin/dws",
+        ].find((p): p is string => Boolean(p && existsSync(p))) ??
+        "dws";
       const child = spawn(bin, [...args], {
         stdio: ["pipe", "pipe", "pipe"],
         ...(spawnOptions.cwd ? { cwd: spawnOptions.cwd } : {}),

@@ -227,6 +227,8 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
     },
 
     async connect(credentials: Credentials, events: ChannelEvents): Promise<DingtalkPersonalConnection> {
+      // Pre-resolve the dws binary path before spawning stream subprocesses (critical for macOS Finder launches).
+      await runner.findBinary().catch(() => undefined);
       const userId = credentials.userId ?? "";
       const openDingTalkId = credentials.openDingTalkId ?? "";
       const userName = credentials.userName ?? "";
@@ -242,11 +244,26 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
       };
 
       const selfIds = new Set<string>([openDingTalkId, userId, botId].filter(Boolean));
-      const selfNames = new Set<string>([userName, botName].filter(Boolean));
+      const parseAliases = (raw: string | undefined): string[] => {
+        if (!raw) return [];
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          return Array.isArray(parsed)
+            ? parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+            : [];
+        } catch {
+          return [];
+        }
+      };
+      const baseSelfNames = [userName, botName].filter(Boolean);
+      const selfNames = new Set<string>([...baseSelfNames, ...parseAliases(credentials.ownerAliases)]);
       const botIds = new Set<string>();
       const deduper = new EventDeduper();
 
       let listenConfig: DwsListenConfig = normalizeListenConfig(options.listenConfig, credentials);
+      let fallbackToPoll = credentials.fallbackToPoll !== "false";
+      let aiTagEnabled = credentials.aiTag !== "false";
+      let preferQuoteReply = credentials.preferQuoteReply !== "false";
       let closed = false;
       let generation = 0;
       let activeStream: DwsStreamHandle | undefined;
@@ -301,15 +318,16 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
             pending.msg = mergeInbound(pending.msg, msg);
             return;
           }
-          const timer = setTimeout(() => {
+          const entry = { msg, timer: undefined as unknown as NodeJS.Timeout };
+          entry.timer = setTimeout(() => {
             pendingCoalesce.delete(msg.platformId);
             if (closed) return;
-            const decision = deduper.check(msg.platformId, msg);
+            const decision = deduper.check(entry.msg.platformId, entry.msg);
             if (decision === "accept" || decision === "upgrade") {
-              events.onMessage(msg);
+              events.onMessage(entry.msg);
             }
           }, coalesceWindowMs);
-          pendingCoalesce.set(msg.platformId, { msg, timer });
+          pendingCoalesce.set(msg.platformId, entry);
           return;
         }
 
@@ -527,8 +545,10 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
         readyTimer = setTimeout(() => {
           readyTimer = undefined;
           if (ready || settled || closed || gen !== generation) return;
-          void handle.stop().catch(() => {});
-          settle("ready timeout");
+          void handle
+            .stop()
+            .catch(() => {})
+            .finally(() => settle("ready timeout"));
         }, readyTimeoutMs);
       };
 
@@ -554,9 +574,13 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
           return;
         }
 
-        // Stream subscription failed permanently: fall back to poll mode automatically.
-        listenConfig = { ...listenConfig, mode: "poll" };
-        startPollLoop(gen);
+        // Stream subscription failed permanently: fall back to poll mode when enabled, otherwise report error.
+        if (fallbackToPoll) {
+          listenConfig = { ...listenConfig, mode: "poll" };
+          startPollLoop(gen);
+        } else {
+          events.onState({ kind: "error", code: "permission_missing" });
+        }
       };
 
       const applyListenConfig = (next: DwsListenConfig) => {
@@ -587,8 +611,24 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
         bot,
         capabilities: () => CAPABILITIES,
 
-        updateListenConfig(config: DwsListenConfig): void {
+        updateListenConfig(
+          config: DwsListenConfig & {
+            readonly fallbackToPoll?: boolean;
+            readonly aiTag?: boolean;
+            readonly preferQuoteReply?: boolean;
+            readonly ownerAliases?: readonly string[];
+          },
+        ): void {
           if (closed) return;
+          if (typeof config.fallbackToPoll === "boolean") fallbackToPoll = config.fallbackToPoll;
+          if (typeof config.aiTag === "boolean") aiTagEnabled = config.aiTag;
+          if (typeof config.preferQuoteReply === "boolean") preferQuoteReply = config.preferQuoteReply;
+          if (Array.isArray(config.ownerAliases)) {
+            selfNames.clear();
+            for (const n of [...baseSelfNames, ...config.ownerAliases]) {
+              if (n.trim()) selfNames.add(n.trim());
+            }
+          }
           const normalized = normalizeListenConfig(config);
           if (normalized.mode === listenConfig.mode && normalized.pollIntervalMs === listenConfig.pollIntervalMs) {
             return;
@@ -627,8 +667,8 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
           const hasMentions = spots.length > 0;
           const degraded: Degradation[] = [];
 
-          // Plain-text quoted reply without mentions or files uses `+messages-reply`.
-          if (message.replyTo && hasText && !hasMentions && !hasFiles && isGroupOrCid) {
+          // Plain-text quoted reply without mentions or files uses `+messages-reply` when preferred.
+          if (preferQuoteReply && message.replyTo && hasText && !hasMentions && !hasFiles && isGroupOrCid) {
             const replyKey = randomUUID();
             try {
               const replyRes = await runner.execJson([
@@ -640,7 +680,7 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
                 message.replyTo,
                 "--content",
                 message.text,
-                "--ai-tag",
+                ...(aiTagEnabled ? ["--ai-tag"] : ["--ai-tag=false"]),
                 "--idempotency-key",
                 replyKey,
                 "--yes",
@@ -683,7 +723,7 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
                 "--markdown",
                 body,
                 ...(atIds.length > 0 ? ["--at-open-dingtalk-ids", atIds.join(",")] : []),
-                "--ai-tag",
+                ...(aiTagEnabled ? ["--ai-tag"] : ["--ai-tag=false"]),
                 "--idempotency-key",
                 idempotencyKey,
                 "--yes",
@@ -709,7 +749,7 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
                 ...targetArgs,
                 "--file",
                 fileArg,
-                "--ai-tag",
+                ...(aiTagEnabled ? ["--ai-tag"] : ["--ai-tag=false"]),
                 "--idempotency-key",
                 idempotencyKey,
                 "--yes",
@@ -973,8 +1013,8 @@ function parseMemberListResponse(raw: unknown): Sender[] {
   if (rawUsers === undefined && rawBots === undefined) {
     throw new Error("Member list response missing users/bots buckets");
   }
-  // If top-level `complete` was explicitly omitted AND no bucket declared `complete === true`, fail closed.
-  if (raw.complete !== true && userBucket?.complete !== true && botBucket?.complete !== true) {
+  // Require top-level complete or complete user bucket (a complete bot bucket alone cannot verify human members).
+  if (raw.complete !== true && userBucket?.complete !== true) {
     throw new Error("Group member list completeness unverified");
   }
 

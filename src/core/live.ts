@@ -251,6 +251,7 @@ export function stepKind(tool: string): StepKind {
 
 interface Entry {
   readonly agentId: string;
+  readonly chatId?: string | undefined;
   /** Matches activity() calls: the agentId for the main session, or a line-specific key. */
   readonly scope: string;
   readonly chat: ChatRef;
@@ -277,16 +278,23 @@ export class LiveReplies {
   private readonly notedAt = new Map<string, number>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
+  private readonly canEmit: (agentId: string, chatId: string) => Promise<boolean>;
 
-  constructor(log: (line: string) => void = () => {}, now: () => number = Date.now) {
+  constructor(
+    log: (line: string) => void = () => {},
+    now: () => number = Date.now,
+    canEmit: (agentId: string, chatId: string) => Promise<boolean> = async () => true,
+  ) {
     this.log = log;
     this.now = now;
+    this.canEmit = canEmit;
   }
 
   /** A message the agent will handle arrived: react, and open a live reply where possible. */
   open(input: {
     messageId: string;
     agentId: string;
+    chatId?: string;
     scope?: string;
     platform: Platform;
     chat: ChatRef;
@@ -295,10 +303,10 @@ export class LiveReplies {
     connection: ChannelConnection;
   }): void {
     const { connection, chat } = input;
-    void connection.react(chat, input.platformMessageId, "processing").catch(() => {});
     const lang = langFor(input.platform);
     const entry: Entry = {
       agentId: input.agentId,
+      chatId: input.chatId,
       scope: input.scope ?? input.agentId,
       chat,
       platformMessageId: input.platformMessageId,
@@ -314,8 +322,12 @@ export class LiveReplies {
       inFlight: undefined,
       closed: false,
     };
-    if (connection.startLive) {
-      entry.live = connection
+    const gate = input.chatId ? this.canEmit(input.agentId, input.chatId).catch(() => false) : Promise.resolve(true);
+    entry.live = gate.then(async (allowed) => {
+      if (!allowed || entry.closed) return undefined;
+      void connection.react(chat, input.platformMessageId, "processing").catch(() => {});
+      if (!connection.startLive) return undefined;
+      const started = await connection
         .startLive(chat, {
           replyTo: input.platformMessageId,
           ...(chat.kind !== "dm" ? { mention: input.senderId } : {}),
@@ -325,10 +337,13 @@ export class LiveReplies {
           this.log(`live reply could not start: ${(error as Error).message}`);
           return undefined;
         });
-      // Keep the elapsed time moving even while nothing else happens.
-      entry.tick = setInterval(() => this.schedule(entry), TICK_MS);
-      entry.tick.unref?.();
-    }
+      if (started && !entry.closed) {
+        // Keep the elapsed time moving even while nothing else happens.
+        entry.tick = setInterval(() => this.schedule(entry), TICK_MS);
+        entry.tick.unref?.();
+      }
+      return started;
+    });
     this.entries.set(input.messageId, entry);
   }
 
@@ -412,6 +427,10 @@ export class LiveReplies {
   }
 
   private async sendNote(entry: Entry, note: string): Promise<void> {
+    if (entry.chatId) {
+      const allowed = await this.canEmit(entry.agentId, entry.chatId).catch(() => false);
+      if (!allowed) return;
+    }
     const key = `${entry.agentId}\u0000${entry.chat.platformId}`;
     const last = this.notedAt.get(key);
     if (last !== undefined && this.now() - last < NOTE_EVERY_MS) return;
