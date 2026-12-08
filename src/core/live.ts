@@ -16,7 +16,7 @@ import { MAX_BOT_HOPS } from "./trigger.ts";
  * that shows the agent's progress and then becomes the answer.
  */
 
-const CHINESE: readonly Platform[] = ["wechat", "wecom", "feishu", "dingtalk", "qq"];
+const CHINESE: readonly Platform[] = ["wechat", "wecom", "feishu", "dingtalk", "dingtalk-personal", "qq"];
 const RENDER_EVERY_MS = 1000;
 const TICK_MS = 5000;
 const MAX_STEPS = 4;

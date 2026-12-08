@@ -937,6 +937,7 @@ export function createApi(mingle: Mingle): Hono<Env> {
       "wechat",
       "wecom",
       "feishu",
+      "dingtalk-personal",
       "dingtalk",
       "qq",
       "slack",
