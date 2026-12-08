@@ -321,37 +321,43 @@ export function DingRulesPanel({
               ]}
             />
           </RuleRow>
-          <RuleRow title={t("rules.listenInterval")} sub={t("rules.listenIntervalSub")}>
-            <div className="flex flex-wrap items-center justify-end gap-1.5">
-              {INTERVAL_PRESETS.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => patchConfig((c) => ({ ...c, listen: { ...c.listen, intervalMinutes: m } }))}
-                  className={`h-7 rounded-full border px-2.5 text-caption transition-colors ${
-                    config.listen.intervalMinutes === m
-                      ? "border-accent bg-accent-tint font-medium text-accent"
-                      : "border-line2 text-ink2 hover:border-accent"
-                  }`}
-                >
-                  {m === 60 ? t("rules.interval1h") : t("rules.intervalMin", { min: String(m) })}
-                </button>
-              ))}
-              <Input
-                type="number"
-                min={1}
-                max={1440}
-                className="w-20"
-                value={config.listen.intervalMinutes}
-                onChange={(e) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    listen: { ...c.listen, intervalMinutes: Math.max(1, Number(e.target.value) || 1) },
-                  }))
-                }
-              />
+          <GroupRow>
+            <div className="flex w-full flex-col gap-2">
+              <div>
+                <div className="text-body text-ink">{t("rules.listenInterval")}</div>
+                <div className="text-caption text-ink3">{t("rules.listenIntervalSub")}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {INTERVAL_PRESETS.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => patchConfig((c) => ({ ...c, listen: { ...c.listen, intervalMinutes: m } }))}
+                    className={`h-7 rounded-full border px-2.5 text-caption transition-colors ${
+                      config.listen.intervalMinutes === m
+                        ? "border-accent bg-accent-tint font-medium text-accent"
+                        : "border-line2 text-ink2 hover:border-accent"
+                    }`}
+                  >
+                    {m === 60 ? t("rules.interval1h") : t("rules.intervalMin", { min: String(m) })}
+                  </button>
+                ))}
+                <Input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  className="!w-20"
+                  value={config.listen.intervalMinutes}
+                  onChange={(e) =>
+                    patchConfig((c) => ({
+                      ...c,
+                      listen: { ...c.listen, intervalMinutes: Math.max(1, Number(e.target.value) || 1) },
+                    }))
+                  }
+                />
+              </div>
             </div>
-          </RuleRow>
+          </GroupRow>
           <RuleRow title={t("rules.fallbackPoll")} sub={t("rules.fallbackPollSub")}>
             <input
               type="checkbox"
