@@ -374,6 +374,48 @@ export function DingRulesPanel({
               onChange={(e) => patchConfig((c) => ({ ...c, listen: { ...c.listen, workHoursOnly: e.target.checked } }))}
             />
           </RuleRow>
+          {config.listen.workHoursOnly ? (
+            <GroupRow>
+              <div className="flex w-full flex-wrap items-center gap-3 text-caption text-ink2">
+                {config.listen.workWindows.map((win, idx) => (
+                  <div key={idx === 0 ? "morning" : `window-${idx}`} className="flex items-center gap-1.5">
+                    <span>{idx === 0 ? t("rules.workWindowMorning") : t("rules.workWindowAfternoon")}</span>
+                    <Input
+                      type="time"
+                      className="!w-28"
+                      value={win.start}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        patchConfig((c) => ({
+                          ...c,
+                          listen: {
+                            ...c.listen,
+                            workWindows: c.listen.workWindows.map((w, i) => (i === idx ? { ...w, start: val } : w)),
+                          },
+                        }));
+                      }}
+                    />
+                    <span>–</span>
+                    <Input
+                      type="time"
+                      className="!w-28"
+                      value={win.end}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        patchConfig((c) => ({
+                          ...c,
+                          listen: {
+                            ...c.listen,
+                            workWindows: c.listen.workWindows.map((w, i) => (i === idx ? { ...w, end: val } : w)),
+                          },
+                        }));
+                      }}
+                    />
+                  </div>
+                ))}
+              </div>
+            </GroupRow>
+          ) : null}
         </Group>
       </Section>
 

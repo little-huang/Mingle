@@ -8,7 +8,7 @@ export type OutboundPolicyMode = "auto" | "draft" | "nosend" | "exclude";
 export type FollowUpUrgency = "off" | "urgent" | "normal" | "low";
 
 export interface WorkHoursWindow {
-  /** Start time in 24h HH:MM format (e.g. "09:30"). */
+  /** Start time in 24h HH:MM format (e.g. "09:00"). */
   readonly start: string;
   /** End time in 24h HH:MM format (e.g. "12:00"). */
   readonly end: string;
@@ -115,8 +115,8 @@ export const DEFAULT_ACK_WORDS: readonly string[] = [
 export const DEFAULT_BACKOFF_MINUTES: readonly number[] = [1, 2, 3, 5, 10, 15, 20, 25, 30, 40, 50, 60];
 
 export const DEFAULT_WORK_WINDOWS: readonly WorkHoursWindow[] = [
-  { start: "09:30", end: "12:00" },
-  { start: "13:30", end: "18:30" },
+  { start: "09:00", end: "12:00" },
+  { start: "13:00", end: "18:00" },
 ];
 
 export const FOLLOW_UP_THRESHOLDS_HOURS: Readonly<Record<Exclude<FollowUpUrgency, "off">, readonly [number, number]>> =

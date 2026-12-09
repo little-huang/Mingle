@@ -55,13 +55,13 @@ describe("ding-rules", () => {
 
   it("measures work hours across lunch breaks and weekends", () => {
     const workDays = [1, 2, 3, 4, 5];
-    // Tuesday 2026-12-08 10:00 -> 15:00 local time: 2h morning (10:00-12:00) + 1.5h afternoon (13:30-15:00) = 3.5h
+    // Tuesday 2026-12-08 10:00 -> 15:00 local time: 2h morning (10:00-12:00) + 2h afternoon (13:00-15:00) = 4h
     const start = new Date(2026, 11, 8, 10, 0, 0);
     const end = new Date(2026, 11, 8, 15, 0, 0);
     expect(isWithinWorkHours(start, workDays, DEFAULT_WORK_WINDOWS)).toBe(true);
     expect(isWithinWorkHours(new Date(2026, 11, 8, 12, 30, 0), workDays, DEFAULT_WORK_WINDOWS)).toBe(false);
     expect(isWithinWorkHours(new Date(2026, 11, 12, 10, 0, 0), workDays, DEFAULT_WORK_WINDOWS)).toBe(false); // Saturday
-    expect(workHoursElapsedMs(start.getTime(), end.getTime(), workDays, DEFAULT_WORK_WINDOWS)).toBe(3.5 * 3_600_000);
+    expect(workHoursElapsedMs(start.getTime(), end.getTime(), workDays, DEFAULT_WORK_WINDOWS)).toBe(4 * 3_600_000);
   });
 
   it("decides reply-watch chases and escalations inside work hours only", () => {
