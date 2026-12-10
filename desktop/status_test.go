@@ -61,10 +61,10 @@ func TestNeeds(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("needs = %#v\nwant %#v", got, want)
 	}
-	if got := en.toolTip(1, len(got)); got != "Mingle — 4 things need you" {
+	if got := en.toolTip(1, len(got)); got != "Mingle Ding — 4 things need you" {
 		t.Errorf("toolTip = %q", got)
 	}
-	if got := zhTexts().runningOnline(1); got != "Mingle 正在运行 · 1 个 Agent 在线" {
+	if got := zhTexts().runningOnline(1); got != "Mingle Ding 正在运行 · 1 个 Agent 在线" {
 		t.Errorf("runningOnline = %q", got)
 	}
 }
@@ -167,10 +167,10 @@ func TestWatcherNotifiesOnlyWhatNeedsTheOwner(t *testing.T) {
 }
 
 func TestQuitDetail(t *testing.T) {
-	if got := enTexts().quitDetail([]string{"Alex", "Bob", "Carol"}); got != "Alex, Bob and Carol will stop answering until you open Mingle again." {
+	if got := enTexts().quitDetail([]string{"Alex", "Bob", "Carol"}); got != "Alex, Bob and Carol will stop answering until you open Mingle Ding again." {
 		t.Errorf("en: %q", got)
 	}
-	if got := zhTexts().quitDetail([]string{"Alex", "Bob"}); got != "退出后，Alex、Bob 将不再回复消息，直到再次打开 Mingle。" {
+	if got := zhTexts().quitDetail([]string{"Alex", "Bob"}); got != "退出后，Alex、Bob 将不再回复消息，直到再次打开 Mingle Ding。" {
 		t.Errorf("zh: %q", got)
 	}
 }

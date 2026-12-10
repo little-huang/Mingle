@@ -5,7 +5,7 @@
  * after the owner has read it. English: it is for a model, which talks to the owner in their language.
  */
 
-export const REPOSITORY = "earayu/Mingle";
+export const REPOSITORY = "little-huang/Mingle";
 
 export function diagnosisPrompt(
   agent: { readonly id: string; readonly name: string },

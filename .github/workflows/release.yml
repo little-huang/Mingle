@@ -74,7 +74,7 @@ jobs:
           elif grep -qiE 'not found|HTTP ?404' "$RUNNER_TEMP/view.err"; then
             flags=""
             if [ "$PRERELEASE" = true ]; then flags="--prerelease"; fi
-            gh release create "$TAG" --draft --verify-tag $flags --title "Mingle $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --draft --verify-tag $flags --title "Mingle Ding $TAG" --notes-file "$RUNNER_TEMP/notes.md"
           else
             echo "::error::cannot inspect release $TAG"
             cat "$RUNNER_TEMP/view.err"
@@ -173,8 +173,8 @@ jobs:
             mount="$(mktemp -d)"
             trap 'hdiutil detach "$mount" -quiet || true; rmdir "$mount"' EXIT
             hdiutil attach "$image" -nobrowse -readonly -mountpoint "$mount"
-            codesign --verify --deep --strict "$mount/Mingle.app"
-            spctl --assess --type execute --verbose=2 "$mount/Mingle.app"
+            codesign --verify --deep --strict "$mount/Mingle Ding.app"
+            spctl --assess --type execute --verbose=2 "$mount/Mingle Ding.app"
             xcrun stapler validate "$image"
             hdiutil detach "$mount" -quiet
             rmdir "$mount"

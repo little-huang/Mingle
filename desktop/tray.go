@@ -85,10 +85,10 @@ func newTrayController(t texts, logs string, updates *Updates, show func()) *tra
 func (c *trayController) start() {
 	icon, template := c.iconFor("normal")
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID:             "mingle",
+		ID:             "mingle-ding",
 		Icon:           icon,
 		IconIsTemplate: template,
-		ToolTip:        "Mingle",
+		ToolTip:        "Mingle Ding",
 		Menu:           mygo.NewMenu([]*mygo.MenuItem{{Label: c.t.starting, Disabled: true}}),
 	})
 	if err != nil {
@@ -300,7 +300,7 @@ func (c *trayController) render() {
 	add(mygo.Separator())
 	add(&mygo.MenuItem{Label: t.quit, Click: func(*mygo.MenuItem, *mygo.Window) { go c.quit() }})
 
-	tip := "Mingle"
+	tip := "Mingle Ding"
 	if running {
 		tip = t.toolTip(online, len(list))
 	}

@@ -34,20 +34,20 @@ const VERSION = "9.8.7";
 const UPDATED = "2026-11-13T00:00:00Z";
 
 const STABLE_NAMES = [
-  "mingle-9.8.7-arm64.dmg",
-  "mingle-9.8.7-amd64.dmg",
-  "mingle-setup-9.8.7-amd64.exe",
-  "mingle-setup-9.8.7-arm64.exe",
-  "mingle_9.8.7_amd64.deb",
-  "mingle_9.8.7_arm64.deb",
-  "mingle-9.8.7-1.x86_64.rpm",
-  "mingle-9.8.7-1.aarch64.rpm",
-  "mingle-9.8.7-darwin-arm64.tar.gz",
-  "mingle-9.8.7-darwin-amd64.tar.gz",
-  "mingle-9.8.7-windows-amd64.tar.gz",
-  "mingle-9.8.7-windows-arm64.tar.gz",
-  "mingle-9.8.7-linux-amd64.tar.gz",
-  "mingle-9.8.7-linux-arm64.tar.gz",
+  "mingle-ding-9.8.7-arm64.dmg",
+  "mingle-ding-9.8.7-amd64.dmg",
+  "mingle-ding-setup-9.8.7-amd64.exe",
+  "mingle-ding-setup-9.8.7-arm64.exe",
+  "mingle-ding_9.8.7_amd64.deb",
+  "mingle-ding_9.8.7_arm64.deb",
+  "mingle-ding-9.8.7-1.x86_64.rpm",
+  "mingle-ding-9.8.7-1.aarch64.rpm",
+  "mingle-ding-9.8.7-darwin-arm64.tar.gz",
+  "mingle-ding-9.8.7-darwin-amd64.tar.gz",
+  "mingle-ding-9.8.7-windows-amd64.tar.gz",
+  "mingle-ding-9.8.7-windows-arm64.tar.gz",
+  "mingle-ding-9.8.7-linux-amd64.tar.gz",
+  "mingle-ding-9.8.7-linux-arm64.tar.gz",
   "update-darwin-arm64.json",
   "update-darwin-amd64.json",
   "update-windows-amd64.json",
@@ -59,10 +59,10 @@ const STABLE_NAMES = [
   "SHA256SUMS",
 ];
 const PRE_NAMES = [
-  "mingle-9.8.7-beta.1-arm64.dmg",
-  "mingle-9.8.7-beta.1-amd64.dmg",
-  "mingle-9.8.7-beta.1-darwin-arm64.tar.gz",
-  "mingle-9.8.7-beta.1-darwin-amd64.tar.gz",
+  "mingle-ding-9.8.7-beta.1-arm64.dmg",
+  "mingle-ding-9.8.7-beta.1-amd64.dmg",
+  "mingle-ding-9.8.7-beta.1-darwin-arm64.tar.gz",
+  "mingle-ding-9.8.7-beta.1-darwin-amd64.tar.gz",
   "update-darwin-arm64.json",
   "update-darwin-amd64.json",
   "install.sh",
@@ -139,16 +139,16 @@ describe("validateRelease", () => {
     const value = stableRelease();
     value.assets.push({
       id: 99,
-      name: "mingle-9.8.6-to-9.8.7-darwin-arm64.delta",
+      name: "mingle-ding-9.8.6-to-9.8.7-darwin-arm64.delta",
       size: 10,
       state: "uploaded",
-      browser_download_url: `${REPO_URL}/releases/download/${TAG}/mingle-9.8.6-to-9.8.7-darwin-arm64.delta`,
+      browser_download_url: `${REPO_URL}/releases/download/${TAG}/mingle-ding-9.8.6-to-9.8.7-darwin-arm64.delta`,
       updated_at: UPDATED,
     });
     expect(validateRelease(value).assets).toHaveLength(24);
   });
   it("requires every stable installer and target", () => {
-    for (const name of ["mingle-setup-9.8.7-arm64.exe", "update-linux-arm64.json", "SHA256SUMS", "install.ps1"]) {
+    for (const name of ["mingle-ding-setup-9.8.7-arm64.exe", "update-linux-arm64.json", "SHA256SUMS", "install.ps1"]) {
       const value = stableRelease();
       value.assets = value.assets.filter((a) => a.name !== name);
       expect(() => validateRelease(value)).toThrow(new RegExp(name.replace(/\./g, "\\.")));
@@ -279,7 +279,7 @@ describe("verifyArtifacts", () => {
   function fixture(options: { delta?: boolean; draft?: boolean } = {}): Fixture {
     const dir = tempDir();
     const names = [...STABLE_NAMES];
-    const deltaName = `mingle-9.8.6-to-${VERSION}-darwin-arm64.delta`;
+    const deltaName = `mingle-ding-9.8.6-to-${VERSION}-darwin-arm64.delta`;
     if (options.delta) names.push(deltaName);
     const contents = new Map(names.map((name) => [name, `payload of ${name}`]));
     for (const [name, content] of contents) writeFileSync(join(dir, name), content);
@@ -288,7 +288,7 @@ describe("verifyArtifacts", () => {
 
     const digestOf = (name: string) => sha256(readFileSync(join(dir, name)));
     const manifest = (target: string) => {
-      const archive = `mingle-${VERSION}-${target}.tar.gz`;
+      const archive = `mingle-ding-${VERSION}-${target}.tar.gz`;
       const doc: Record<string, unknown> = {
         version: VERSION,
         url: `${REPO_URL}/releases/download/${TAG}/${archive}`,
@@ -361,7 +361,7 @@ describe("verifyArtifacts", () => {
   it(
     "rejects corrupted bytes of the same length",
     rejects(/digest does not match/, (f) => {
-      const name = "mingle-9.8.7-darwin-arm64.tar.gz";
+      const name = "mingle-ding-9.8.7-darwin-arm64.tar.gz";
       writeFileSync(join(f.dir, name), "x".repeat(`payload of ${name}`.length));
     }),
   );
@@ -407,13 +407,13 @@ describe("verifyArtifacts", () => {
     "rejects a metadata size that disagrees with the file",
     rejects(
       /size .* does not match release metadata/,
-      (f) => writeFileSync(join(f.dir, "mingle-9.8.7-darwin-arm64.tar.gz"), "short"),
+      (f) => writeFileSync(join(f.dir, "mingle-ding-9.8.7-darwin-arm64.tar.gz"), "short"),
       { keepSizes: true },
     ),
   );
   it(
     "rejects a missing archive",
-    rejects(/Missing downloaded asset/, (f) => rmSync(join(f.dir, "mingle-9.8.7-windows-amd64.tar.gz"))),
+    rejects(/Missing downloaded asset/, (f) => rmSync(join(f.dir, "mingle-ding-9.8.7-windows-amd64.tar.gz"))),
   );
   it(
     "rejects a checksum entry removed from SHA256SUMS",
@@ -447,7 +447,7 @@ describe("verifyArtifacts", () => {
     "rejects a checksum entry for a file the release does not have",
     rejects(/unknown file/, (f) => {
       const path = join(f.dir, "SHA256SUMS");
-      writeFileSync(path, `${readFileSync(path, "utf8")}${sha256("x")}  mingle-9.8.7-extra.txt\n`);
+      writeFileSync(path, `${readFileSync(path, "utf8")}${sha256("x")}  mingle-ding-9.8.7-extra.txt\n`);
     }),
   );
   it(
@@ -483,7 +483,7 @@ describe("verifyArtifacts", () => {
   );
   it(
     "rejects a missing delta file",
-    rejects(/Missing downloaded asset/, (f) => rmSync(join(f.dir, "mingle-9.8.6-to-9.8.7-darwin-arm64.delta")), {
+    rejects(/Missing downloaded asset/, (f) => rmSync(join(f.dir, "mingle-ding-9.8.6-to-9.8.7-darwin-arm64.delta")), {
       delta: true,
     }),
   );
@@ -698,14 +698,14 @@ describe("assembleArtifacts", () => {
 
   it("rejects a missing required asset", async () => {
     const { input, output, groups } = builds();
-    const name = "mingle-9.8.7-arm64.dmg";
+    const name = "mingle-ding-9.8.7-arm64.dmg";
     rmSync(join(holder(groups, name), name));
     await expect(assembleArtifacts(TAG, input, output)).rejects.toThrow(/Missing build artifact/);
   });
 
   it("rejects payload bytes that drift from the leg's SHA256SUMS", async () => {
     const { input, output, groups } = builds();
-    const name = "mingle-9.8.7-arm64.dmg";
+    const name = "mingle-ding-9.8.7-arm64.dmg";
     writeFileSync(join(holder(groups, name), name), "tampered payload");
     await expect(assembleArtifacts(TAG, input, output)).rejects.toThrow(/digest does not match/);
   });
@@ -743,13 +743,16 @@ describe("assembleArtifacts", () => {
 
   it.skipIf(process.platform === "win32")("rejects a symlinked artifact", async () => {
     const { input, output, groups } = builds();
-    symlinkSync(join(holder(groups, "install.sh"), "install.sh"), join(must(groups[0]), "mingle-9.8.7-evil.delta"));
+    symlinkSync(
+      join(holder(groups, "install.sh"), "install.sh"),
+      join(must(groups[0]), "mingle-ding-9.8.7-evil.delta"),
+    );
     await expect(assembleArtifacts(TAG, input, output)).rejects.toThrow(/Not a regular/);
   });
 
   it("carries delta files through to the assembled output", async () => {
     const { input, output, groups } = builds();
-    const delta = "mingle-9.8.6-to-9.8.7-darwin-arm64.delta";
+    const delta = "mingle-ding-9.8.6-to-9.8.7-darwin-arm64.delta";
     const group = must(groups[0]);
     writeFileSync(join(group, delta), `payload of ${delta}`);
     const fragment = join(group, "..", "SHA256SUMS");
@@ -780,14 +783,14 @@ describe("site build", () => {
       expect(en).toContain(`${dl}/${name}`);
       expect(zh).toContain(`${dl}/${name}`);
     }
-    expect(en).toContain(`data-mac="${dl}/mingle-${VERSION}-arm64.dmg"`);
-    expect(en).toContain(`data-windows="${dl}/mingle-setup-${VERSION}-amd64.exe"`);
+    expect(en).toContain(`data-mac="${dl}/mingle-ding-${VERSION}-arm64.dmg"`);
+    expect(en).toContain(`data-windows="${dl}/mingle-ding-setup-${VERSION}-amd64.exe"`);
     expect(en).toContain(`href="${REPO_URL}/releases/tag/${TAG}"`);
     expect(en).toContain("v9.8.7");
     expect(zh).toContain("发布说明");
     expect(en).not.toContain("aren't signed");
     expect(zh).not.toContain("暂未签名");
-    expect(en).not.toContain(`mingle-${pkg.version}-`);
+    expect(en).not.toContain(`mingle-ding-${pkg.version}-`);
     expect(llms).toContain(`${REPO_URL}/releases/tag/${TAG}`);
     expect(llms).toContain("v9.8.7");
     expect(llms).toContain("release notes");
@@ -853,8 +856,8 @@ describe("site build", () => {
         expect(html).toContain(`href="https://mingle.build/${app}/"`);
         expect(html).toContain(`href="https://mingle.build/zh/${app}/"`);
         expect(html).toContain(`property="og:image" content="https://mingle.build/img/og/${app}-${ogLang}.png"`);
-        expect(html).toContain(`${dl}/mingle-${VERSION}-arm64.dmg`);
-        expect(html).not.toContain(`mingle-${pkg.version}-`);
+        expect(html).toContain(`${dl}/mingle-ding-${VERSION}-arm64.dmg`);
+        expect(html).not.toContain(`mingle-ding-${pkg.version}-`);
         expect(html).not.toContain("aren't signed");
         expect(html).not.toContain("暂未签名");
         const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map(
@@ -881,7 +884,7 @@ describe("site build", () => {
         const html = readFileSync(filePath, "utf8");
         expect(html).toContain(`<link rel="canonical" href="https://mingle.build${relPath}">`);
         expect(html).toContain(`property="og:image" content="https://mingle.build/img/og/${slug}-${ogLang}.png"`);
-        expect(html).toContain(`${dl}/mingle-${VERSION}-arm64.dmg`);
+        expect(html).toContain(`${dl}/mingle-ding-${VERSION}-arm64.dmg`);
         const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map(
           (m) => JSON.parse(must(m[1])) as Record<string, unknown>,
         );
@@ -961,7 +964,7 @@ if (args[0] === "start") {
 }
 `,
     );
-    const artifact = join(dir, "mingle-9.8.7-linux-amd64.tar.gz");
+    const artifact = join(dir, "mingle-ding-9.8.7-linux-amd64.tar.gz");
     await run("tar", ["-czf", artifact, "-C", pkg, "."]);
 
     const smoke = join(ROOT, "scripts/package-smoke.mjs");
@@ -1037,5 +1040,19 @@ describe.skipIf(process.platform === "win32")("release workflow plan", () => {
     expect(YAML).not.toContain("upload=-upload");
     expect(YAML).not.toContain(" $upload");
     expect(YAML).toContain("mingle-macOS-arm64");
+  });
+
+  it("configures desktop/mygo.config.ts updater for little-huang/Mingle with a valid 32-byte Ed25519 public key", async () => {
+    const config = (await import("../desktop/mygo.config.ts")).default as {
+      name: string;
+      slug: string;
+      identifier: string;
+      updates: { github: string; publicKey: string };
+    };
+    expect(config.name).toBe("Mingle Ding");
+    expect(config.slug).toBe("mingle-ding");
+    expect(config.identifier).toBe("io.github.little-huang.mingle-ding");
+    expect(config.updates.github).toBe("little-huang/Mingle");
+    expect(Buffer.from(config.updates.publicKey, "base64").length).toBe(32);
   });
 });

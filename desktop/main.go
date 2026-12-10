@@ -68,7 +68,7 @@ func main() {
 		}
 
 		options := mygo.WindowOptions{
-			Title:     "Mingle",
+			Title:     "Mingle Ding",
 			Width:     1180,
 			Height:    800,
 			MinWidth:  720,
@@ -127,7 +127,7 @@ func main() {
 
 func setAppMenu(tray *trayController) {
 	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-		{Label: "Mingle", Submenu: []*mygo.MenuItem{
+		{Label: "Mingle Ding", Submenu: []*mygo.MenuItem{
 			{Role: mygo.RoleAbout},
 			updater.MenuItem(),
 			mygo.Separator(),

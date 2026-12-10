@@ -33,24 +33,24 @@ const ROOT = resolve(import.meta.dirname, "../..");
 const SITE = join(ROOT, "site");
 const OUT = values.out ? resolve(values.out) : join(SITE, "dist");
 const ORIGIN = "https://mingle.build";
-const REPO = "https://github.com/earayu/Mingle";
+const REPO = "https://github.com/little-huang/Mingle";
 const EMAIL = "earayu@gmail.com";
 const latest = `${REPO}/releases/latest/download`;
 
 const downloads = {
   mac: [
-    ["Apple Silicon", asset(`mingle-${version}-arm64.dmg`)],
-    ["Intel", asset(`mingle-${version}-amd64.dmg`)],
+    ["Apple Silicon", asset(`mingle-ding-${version}-arm64.dmg`)],
+    ["Intel", asset(`mingle-ding-${version}-amd64.dmg`)],
   ],
   windows: [
-    ["x64", asset(`mingle-setup-${version}-amd64.exe`)],
-    ["ARM", asset(`mingle-setup-${version}-arm64.exe`)],
+    ["x64", asset(`mingle-ding-setup-${version}-amd64.exe`)],
+    ["ARM", asset(`mingle-ding-setup-${version}-arm64.exe`)],
   ],
   linux: [
-    [".deb x64", asset(`mingle_${version}_amd64.deb`)],
-    [".deb ARM", asset(`mingle_${version}_arm64.deb`)],
-    [".rpm x64", asset(`mingle-${version}-1.x86_64.rpm`)],
-    [".rpm ARM", asset(`mingle-${version}-1.aarch64.rpm`)],
+    [".deb x64", asset(`mingle-ding_${version}_amd64.deb`)],
+    [".deb ARM", asset(`mingle-ding_${version}_arm64.deb`)],
+    [".rpm x64", asset(`mingle-ding-${version}-1.x86_64.rpm`)],
+    [".rpm ARM", asset(`mingle-ding-${version}-1.aarch64.rpm`)],
   ],
 };
 // The terminal install commands deliberately follow "latest": the scripts

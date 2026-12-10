@@ -37,53 +37,53 @@ func newTexts() texts {
 func zhTexts() texts {
 	return texts{
 		zh:             true,
-		starting:       "Mingle 正在启动…",
-		restarting:     "Mingle 已停止，正在重新启动…",
-		restartHint:    pick(isMac, "一直停在这里时，从菜单栏的 Mingle 图标打开“查看日志”。", "一直停在这里时，在托盘图标上点右键，打开“查看日志”。"),
-		running:        "Mingle 正在运行",
-		stopped:        "Mingle 已停止",
-		open:           "打开 Mingle",
+		starting:       "Mingle Ding 正在启动…",
+		restarting:     "Mingle Ding 已停止，正在重新启动…",
+		restartHint:    pick(isMac, "一直停在这里时，从菜单栏的 Mingle Ding 图标打开“查看日志”。", "一直停在这里时，在托盘图标上点右键，打开“查看日志”。"),
+		running:        "Mingle Ding 正在运行",
+		stopped:        "Mingle Ding 已停止",
+		open:           "打开 Mingle Ding",
 		logs:           "查看日志",
 		openAtLogin:    "登录时打开",
 		keepAwake:      "插电时保持唤醒",
-		quit:           "退出 Mingle",
+		quit:           "退出 Mingle Ding",
 		settings:       "设置…",
 		newAgent:       "新建 Agent",
 		noChatApps:     "还没有连接聊天软件",
-		quitTitle:      "退出 Mingle？",
+		quitTitle:      "退出 Mingle Ding？",
 		quitButton:     "退出",
 		cancel:         "取消",
-		closeHintTitle: "Mingle 仍在运行",
+		closeHintTitle: "Mingle Ding 仍在运行",
 		closeHintBody:  "Agent 会继续回复消息。在托盘图标上点右键可以退出；把图标拖到任务栏上可以一直看到它。",
-		errorBody:      "打开 Mingle 查看原因。",
-		failedBody:     "打开 Mingle，问题解决后点重试。",
-		downBody:       "Mingle 正在重新连接，电脑联网后会自动恢复。",
+		errorBody:      "打开 Mingle Ding 查看原因。",
+		failedBody:     "打开 Mingle Ding，问题解决后点重试。",
+		downBody:       "Mingle Ding 正在重新连接，电脑联网后会自动恢复。",
 	}
 }
 
 func enTexts() texts {
 	return texts{
-		starting:       "Mingle is starting…",
-		restarting:     "Mingle stopped and is restarting…",
-		restartHint:    pick(isMac, "If it stays here, choose Show Logs from the Mingle icon in the menu bar.", "If it stays here, right-click the icon in the notification area and choose Show Logs."),
-		running:        "Mingle is running",
-		stopped:        "Mingle has stopped",
-		open:           "Open Mingle",
+		starting:       "Mingle Ding is starting…",
+		restarting:     "Mingle Ding stopped and is restarting…",
+		restartHint:    pick(isMac, "If it stays here, choose Show Logs from the Mingle Ding icon in the menu bar.", "If it stays here, right-click the icon in the notification area and choose Show Logs."),
+		running:        "Mingle Ding is running",
+		stopped:        "Mingle Ding has stopped",
+		open:           "Open Mingle Ding",
 		logs:           "Show Logs",
 		openAtLogin:    "Open at Login",
 		keepAwake:      "Stay Awake on Power",
-		quit:           "Quit Mingle",
+		quit:           "Quit Mingle Ding",
 		settings:       "Settings…",
 		newAgent:       "New Agent",
 		noChatApps:     "No chat app connected",
-		quitTitle:      "Quit Mingle?",
+		quitTitle:      "Quit Mingle Ding?",
 		quitButton:     "Quit",
 		cancel:         "Cancel",
-		closeHintTitle: "Mingle is still running",
+		closeHintTitle: "Mingle Ding is still running",
 		closeHintBody:  "Your agents keep answering. Right-click the icon in the notification area to quit; drag it onto the taskbar to keep it in sight.",
-		errorBody:      "Open Mingle to see why.",
-		failedBody:     "Open Mingle to retry once the problem is fixed.",
-		downBody:       "Mingle keeps reconnecting; it comes back once the computer is online.",
+		errorBody:      "Open Mingle Ding to see why.",
+		failedBody:     "Open Mingle Ding to retry once the problem is fixed.",
+		downBody:       "Mingle Ding keeps reconnecting; it comes back once the computer is online.",
 	}
 }
 
@@ -100,7 +100,7 @@ func (t texts) runningOnline(online int) string {
 		return t.running
 	}
 	if t.zh {
-		return fmt.Sprintf("Mingle 正在运行 · %d 个 Agent 在线", online)
+		return fmt.Sprintf("Mingle Ding 正在运行 · %d 个 Agent 在线", online)
 	}
 	return t.running + " · " + t.plural(online, "1 agent online", "%d agents online")
 }
@@ -108,13 +108,13 @@ func (t texts) runningOnline(online int) string {
 func (t texts) toolTip(online, needs int) string {
 	switch {
 	case needs > 0 && t.zh:
-		return fmt.Sprintf("Mingle — 需要处理 %d 项", needs)
+		return fmt.Sprintf("Mingle Ding — 需要处理 %d 项", needs)
 	case needs > 0:
-		return "Mingle — " + t.plural(needs, "1 thing needs you", "%d things need you")
+		return "Mingle Ding — " + t.plural(needs, "1 thing needs you", "%d things need you")
 	case t.zh:
-		return fmt.Sprintf("Mingle — %d 个 Agent 在线", online)
+		return fmt.Sprintf("Mingle Ding — %d 个 Agent 在线", online)
 	default:
-		return "Mingle — " + t.plural(online, "1 agent online", "%d agents online")
+		return "Mingle Ding — " + t.plural(online, "1 agent online", "%d agents online")
 	}
 }
 
@@ -168,8 +168,8 @@ func (t texts) offlineBecause(reason string) string {
 }
 
 func (t texts) platform(p string) string {
-	zh := map[string]string{"wechat": "微信", "wecom": "企业微信", "feishu": "飞书", "dingtalk": "钉钉"}
-	en := map[string]string{"wechat": "WeChat", "wecom": "WeCom", "feishu": "Feishu", "dingtalk": "DingTalk"}
+	zh := map[string]string{"wechat": "微信", "wecom": "企业微信", "feishu": "飞书", "dingtalk": "钉钉", "dingtalk-personal": "钉钉个人号"}
+	en := map[string]string{"wechat": "WeChat", "wecom": "WeCom", "feishu": "Feishu", "dingtalk": "DingTalk", "dingtalk-personal": "DingTalk Personal"}
 	other := map[string]string{"qq": "QQ", "slack": "Slack", "discord": "Discord", "telegram": "Telegram", "github": "GitHub"}
 	if name, ok := other[p]; ok {
 		return name
@@ -244,9 +244,9 @@ func (t texts) names(names []string) string {
 
 func (t texts) quitDetail(names []string) string {
 	if t.zh {
-		return "退出后，" + t.names(names) + " 将不再回复消息，直到再次打开 Mingle。"
+		return "退出后，" + t.names(names) + " 将不再回复消息，直到再次打开 Mingle Ding。"
 	}
-	return t.names(names) + " will stop answering until you open Mingle again."
+	return t.names(names) + " will stop answering until you open Mingle Ding again."
 }
 
 func (t texts) errorTitle(agent, platform string) string {

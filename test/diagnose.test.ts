@@ -56,7 +56,7 @@ describe("diagnosis prompt", () => {
     expect(text).toContain(`agent: ${agentId} · status idle`);
     expect(text).toContain(`"${mingle.cliPath}" log --agent ${agentId}`);
     expect(text).toContain(`git checkout v${VERSION}`);
-    expect(text).toContain("gh issue create --repo earayu/Mingle");
+    expect(text).toContain("gh issue create --repo little-huang/Mingle");
     expect(text).toContain("do not open a pull request");
     expect(text).toContain("file it only after they agree");
     expect(text).not.toContain("pumpkin");

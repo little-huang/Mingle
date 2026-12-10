@@ -20,8 +20,9 @@ import { copyFile, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/pr
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const REPOSITORY = "earayu/Mingle";
+export const REPOSITORY = "little-huang/Mingle";
 export const REPO_URL = `https://github.com/${REPOSITORY}`;
+export const ARTIFACT_SLUG = "mingle-ding";
 
 export interface ReleaseAsset {
   id: number;
@@ -71,19 +72,19 @@ export function releaseTargets(prerelease: boolean): string[] {
 
 /** Every file a complete release must carry. Extra assets are permitted. */
 export function requiredAssets(version: string, prerelease: boolean): string[] {
-  const installers = [`mingle-${version}-arm64.dmg`, `mingle-${version}-amd64.dmg`];
+  const installers = [`${ARTIFACT_SLUG}-${version}-arm64.dmg`, `${ARTIFACT_SLUG}-${version}-amd64.dmg`];
   if (!prerelease)
     installers.push(
-      `mingle-setup-${version}-amd64.exe`,
-      `mingle-setup-${version}-arm64.exe`,
-      `mingle_${version}_amd64.deb`,
-      `mingle_${version}_arm64.deb`,
-      `mingle-${version}-1.x86_64.rpm`,
-      `mingle-${version}-1.aarch64.rpm`,
+      `${ARTIFACT_SLUG}-setup-${version}-amd64.exe`,
+      `${ARTIFACT_SLUG}-setup-${version}-arm64.exe`,
+      `${ARTIFACT_SLUG}_${version}_amd64.deb`,
+      `${ARTIFACT_SLUG}_${version}_arm64.deb`,
+      `${ARTIFACT_SLUG}-${version}-1.x86_64.rpm`,
+      `${ARTIFACT_SLUG}-${version}-1.aarch64.rpm`,
     );
   return [
     ...installers,
-    ...releaseTargets(prerelease).flatMap((t) => [`mingle-${version}-${t}.tar.gz`, `update-${t}.json`]),
+    ...releaseTargets(prerelease).flatMap((t) => [`${ARTIFACT_SLUG}-${version}-${t}.tar.gz`, `update-${t}.json`]),
     "install.sh",
     ...(prerelease ? [] : ["install.ps1"]),
     "SHA256SUMS",
@@ -304,7 +305,13 @@ export async function verifyArtifacts(release: Release, directory: string, publi
     const manifest = parseManifest(await readFile(join(directory, name), "utf8"), name);
     if (manifest.version !== version)
       throw new Error(`${name}: version ${JSON.stringify(manifest.version)} does not match ${version}`);
-    checkSignedFile(name, `mingle-${version}-${target}.tar.gz`, manifest.url, manifest.size, manifest.signature);
+    checkSignedFile(
+      name,
+      `${ARTIFACT_SLUG}-${version}-${target}.tar.gz`,
+      manifest.url,
+      manifest.size,
+      manifest.signature,
+    );
 
     if (manifest.deltas === undefined) continue;
     if (!Array.isArray(manifest.deltas)) throw new Error(`${name}: deltas is not an array`);
@@ -321,7 +328,7 @@ export async function verifyArtifacts(release: Release, directory: string, publi
       froms.add(delta.from);
       checkSignedFile(
         name,
-        `mingle-${delta.from}-to-${version}-${target}.delta`,
+        `${ARTIFACT_SLUG}-${delta.from}-to-${version}-${target}.delta`,
         delta.url,
         delta.size,
         delta.signature,
@@ -363,7 +370,7 @@ export async function assembleArtifacts(tag: string, input: string, output: stri
         }
         continue;
       }
-      if (!ASSET_NAME.test(name) || (!required.has(name) && !/^mingle-.*\.delta$/.test(name)))
+      if (!ASSET_NAME.test(name) || (!required.has(name) && !/^mingle-ding-.*\.delta$/.test(name)))
         throw new Error(`Unexpected build artifact: ${name}`);
       const digest = await sha256File(path);
       const previous = files.get(name);

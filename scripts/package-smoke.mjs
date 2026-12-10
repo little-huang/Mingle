@@ -6,7 +6,7 @@
 //   node scripts/package-smoke.mjs desktop/build/darwin-arm64/*.dmg
 //
 // Supported: .dmg (needs macOS), .tar.gz and .deb (Linux), .exe (Windows —
-// installs silently to %LOCALAPPDATA%\Programs\Mingle; run on Windows, x64).
+// installs silently to %LOCALAPPDATA%\Programs\Mingle Ding; run on Windows, x64).
 import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,7 +60,7 @@ async function unpack(artifact, work) {
     await run(artifact, ["/S"], { timeout: 180_000 });
     const local = process.env.LOCALAPPDATA;
     if (!local) throw new Error("LOCALAPPDATA is not set");
-    return join(local, "Programs", "Mingle");
+    return join(local, "Programs", "Mingle Ding");
   }
   throw new Error(`unsupported artifact: ${artifact}`);
 }

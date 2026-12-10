@@ -16,7 +16,7 @@ export default {
   license: "MIT",
   out: "build",
   updates: {
-    publicKey: process.env.MINGLE_DING_UPDATER_PUBLIC_KEY ?? "",
+    publicKey: process.env.MINGLE_DING_UPDATER_PUBLIC_KEY || "oWbk4bijpAtKli2IApkqdiq0dkXuZK/ULlO+Cqs73gk=",
     github: "little-huang/Mingle",
     // Release notes for the update window: the version's section of the root changelog.
     changelog: "../CHANGELOG.md",
