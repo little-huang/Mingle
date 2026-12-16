@@ -55,6 +55,10 @@ export interface DwsRunner {
   findBinary(): Promise<string | undefined>;
   execJson<T = unknown>(args: readonly string[], options?: DwsExecOptions): Promise<T>;
   spawnStream(args: readonly string[], options?: DwsSpawnOptions): DwsStreamHandle;
+  /** Optional installer for one-click onboarding (`npm install -g dingtalk-workspace-cli` or Homebrew). */
+  installDws?(): Promise<void>;
+  /** Optional helper to list direct child PIDs (handles Node wrapper -> vendor/dws binary). */
+  listChildPids?(pid: number): Promise<readonly number[]>;
 }
 
 export interface DwsErrorPayload {
@@ -438,6 +442,85 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
       };
 
       return handle;
+    },
+
+    async installDws(): Promise<void> {
+      const runInstaller = (bin: string, args: readonly string[]): Promise<void> =>
+        new Promise((resolve, reject) => {
+          execFile(bin, [...args], { timeout: 300_000, maxBuffer: MAX_EXEC_BUFFER_BYTES }, (error, _out, stderr) => {
+            if (error) {
+              reject(
+                new DwsCliError({
+                  message: String(stderr ?? "").trim() || error.message || `Failed to run ${bin}`,
+                  stderr: String(stderr ?? ""),
+                  reason: "install_failed",
+                  retryable: true,
+                }),
+              );
+              return;
+            }
+            resolve();
+          });
+        });
+
+      const candidates: Array<{ bin: string; args: readonly string[] }> = [];
+      if (process.platform === "darwin") {
+        for (const brew of ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) {
+          if (existsSync(brew)) {
+            candidates.push({ bin: brew, args: ["install", "dingtalk/tap/dws"] });
+            break;
+          }
+        }
+      }
+      const npmBin =
+        process.platform === "win32"
+          ? "npm.cmd"
+          : existsSync("/opt/homebrew/bin/npm")
+            ? "/opt/homebrew/bin/npm"
+            : existsSync("/usr/local/bin/npm")
+              ? "/usr/local/bin/npm"
+              : "npm";
+      candidates.push({ bin: npmBin, args: ["install", "-g", "dingtalk-workspace-cli"] });
+
+      let lastErr: unknown;
+      for (const candidate of candidates) {
+        try {
+          await runInstaller(candidate.bin, candidate.args);
+          cachedBinary = undefined;
+          const found = await findDwsBinary();
+          if (found) {
+            cachedBinary = found;
+            return;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw (
+        lastErr ??
+        new DwsCliError({
+          message: "dws installation finished but binary was not found on PATH",
+          reason: "install_failed",
+          retryable: true,
+        })
+      );
+    },
+
+    async listChildPids(pid: number): Promise<readonly number[]> {
+      if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return [];
+      return await new Promise<readonly number[]>((resolve) => {
+        execFile("/usr/bin/pgrep", ["-P", String(pid)], { timeout: 5_000 }, (error, stdout) => {
+          if (error) {
+            resolve([]);
+            return;
+          }
+          const pids = String(stdout ?? "")
+            .split(/\s+/)
+            .map((tok) => Number(tok))
+            .filter((n) => Number.isInteger(n) && n > 0);
+          resolve(pids);
+        });
+      });
     },
   };
 }

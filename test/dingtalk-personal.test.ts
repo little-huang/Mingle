@@ -12,6 +12,7 @@ import {
   type DingtalkPersonalConnection,
   DWS_STREAM_EVENTS,
   dingtalkPersonalChannel,
+  evaluateDwsStreamStatus,
 } from "../src/channels/dingtalk-personal/dingtalk-personal.ts";
 import {
   createDwsRunner,
@@ -73,11 +74,22 @@ class FakeDwsRunner implements DwsRunner {
   binary: string | undefined = "/usr/local/bin/dws";
   readonly execCalls: ExecCall[] = [];
   readonly streams: FakeStreamHandle[] = [];
+  installCalls = 0;
+  childPids: readonly number[] = [];
   execHandler: (args: readonly string[], options?: DwsExecOptions) => Promise<unknown> | unknown = async () => ({});
   onSpawn?: (stream: FakeStreamHandle) => void;
 
   async findBinary(): Promise<string | undefined> {
     return this.binary;
+  }
+
+  async installDws(): Promise<void> {
+    this.installCalls += 1;
+    this.binary = "/opt/homebrew/bin/dws";
+  }
+
+  async listChildPids(): Promise<readonly number[]> {
+    return this.childPids;
   }
 
   async execJson<T = unknown>(args: readonly string[], options?: DwsExecOptions): Promise<T> {
@@ -714,6 +726,102 @@ describe("stream mode, dedup upgrade, 0/2/1 retry budget, and fallback", () => {
 
     await conn.close();
   });
+
+  it("evaluates dws event status payload and restarts wedged streams after two consecutive failed checks", async () => {
+    vi.useFakeTimers();
+    const healthyPayload = {
+      bus: {
+        entry: { state: "running" },
+        live: {
+          source_state: { state: "connected" },
+          consumers: DWS_STREAM_EVENTS.map((ev) => ({ pid: 5555, event_types: [ev] })),
+        },
+      },
+    };
+    expect(evaluateDwsStreamStatus(healthyPayload, new Set([4242, 5555])).ok).toBe(true);
+    expect(evaluateDwsStreamStatus(healthyPayload, new Set([9999])).ok).toBe(false);
+    expect(
+      evaluateDwsStreamStatus(
+        {
+          bus: {
+            entry: { state: "running" },
+            live: { source_state: { state: "disconnected" }, consumers: [] },
+          },
+        },
+        new Set([4242]),
+      ).ok,
+    ).toBe(false);
+
+    const runner = new FakeDwsRunner();
+    runner.childPids = [5555];
+    let statusCalls = 0;
+    runner.execHandler = (args) => {
+      if (args[0] === "event" && args[1] === "status") {
+        statusCalls += 1;
+        // First check healthy, next two checks wedged (missing consumer PID), then healthy again.
+        if (statusCalls === 1 || statusCalls >= 4) return healthyPayload;
+        return {
+          bus: {
+            entry: { state: "running" },
+            live: { source_state: { state: "connected" }, consumers: [] },
+          },
+        };
+      }
+      return {};
+    };
+    const { events } = makeEvents();
+    const channel = dingtalkPersonalChannel({
+      runner,
+      retryDelayMs: 100,
+      streamHealthIntervalMs: 1_000,
+      streamHealthRetryWaitMs: 200,
+    });
+    const conn = await channel.connect(DEFAULT_CREDS, events);
+    const first = streamAt(runner, 0);
+    first.emitStderr("[event] ready event_count=3 bus_pid=100\n");
+
+    // 1st health check (t=1000ms): healthy -> stream stays alive.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(statusCalls).toBe(1);
+    expect(first.stopCalls).toBe(0);
+
+    // 2nd health check (t=2000ms): suspect strike 1 -> recheck scheduled in 200ms, NOT stopped yet.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(statusCalls).toBe(2);
+    expect(first.stopCalls).toBe(0);
+
+    // Confirmation check (t=2200ms): strike 2 -> graceful stop() -> reconnect spawns stream #2.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(statusCalls).toBe(3);
+    expect(first.stopCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(runner.streams).toHaveLength(2);
+
+    await conn.close();
+  });
+
+  it("supports one-click dws installation via setup.act('install')", async () => {
+    const runner = new FakeDwsRunner();
+    runner.binary = undefined;
+    runner.execHandler = () => ({ authenticated: false });
+    const channel = dingtalkPersonalChannel({ runner });
+    expect(channel.setup?.actions).toContain("install");
+
+    const before = await channel.setup?.check();
+    expect(before?.checks).toEqual([
+      { id: "dws_installed", state: "missing" },
+      { id: "dws_logged_in", state: "unknown" },
+    ]);
+
+    await channel.setup?.act?.("install");
+    expect(runner.installCalls).toBe(1);
+
+    const after = await channel.setup?.check();
+    expect(after?.checks).toEqual([
+      { id: "dws_installed", state: "ok" },
+      { id: "dws_logged_in", state: "missing" },
+    ]);
+  });
 });
 
 // -------------------------------------------------- poll mode & mode switching
@@ -1029,5 +1137,101 @@ describe("send, listMembers, and download", () => {
     ]);
 
     await conn.close();
+  });
+
+  it("evaluates dws event status payload and restarts wedged streams after two consecutive failed checks", async () => {
+    vi.useFakeTimers();
+    const healthyPayload = {
+      bus: {
+        entry: { state: "running" },
+        live: {
+          source_state: { state: "connected" },
+          consumers: DWS_STREAM_EVENTS.map((ev) => ({ pid: 5555, event_types: [ev] })),
+        },
+      },
+    };
+    expect(evaluateDwsStreamStatus(healthyPayload, new Set([4242, 5555])).ok).toBe(true);
+    expect(evaluateDwsStreamStatus(healthyPayload, new Set([9999])).ok).toBe(false);
+    expect(
+      evaluateDwsStreamStatus(
+        {
+          bus: {
+            entry: { state: "running" },
+            live: { source_state: { state: "disconnected" }, consumers: [] },
+          },
+        },
+        new Set([4242]),
+      ).ok,
+    ).toBe(false);
+
+    const runner = new FakeDwsRunner();
+    runner.childPids = [5555];
+    let statusCalls = 0;
+    runner.execHandler = (args) => {
+      if (args[0] === "event" && args[1] === "status") {
+        statusCalls += 1;
+        // First check healthy, next two checks wedged (missing consumer PID), then healthy again.
+        if (statusCalls === 1 || statusCalls >= 4) return healthyPayload;
+        return {
+          bus: {
+            entry: { state: "running" },
+            live: { source_state: { state: "connected" }, consumers: [] },
+          },
+        };
+      }
+      return {};
+    };
+    const { events } = makeEvents();
+    const channel = dingtalkPersonalChannel({
+      runner,
+      retryDelayMs: 100,
+      streamHealthIntervalMs: 1_000,
+      streamHealthRetryWaitMs: 200,
+    });
+    const conn = await channel.connect(DEFAULT_CREDS, events);
+    const first = streamAt(runner, 0);
+    first.emitStderr("[event] ready event_count=3 bus_pid=100\n");
+
+    // 1st health check (t=1000ms): healthy -> stream stays alive.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(statusCalls).toBe(1);
+    expect(first.stopCalls).toBe(0);
+
+    // 2nd health check (t=2000ms): suspect strike 1 -> recheck scheduled in 200ms, NOT stopped yet.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(statusCalls).toBe(2);
+    expect(first.stopCalls).toBe(0);
+
+    // Confirmation check (t=2200ms): strike 2 -> graceful stop() -> reconnect spawns stream #2.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(statusCalls).toBe(3);
+    expect(first.stopCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(runner.streams).toHaveLength(2);
+
+    await conn.close();
+  });
+
+  it("supports one-click dws installation via setup.act('install')", async () => {
+    const runner = new FakeDwsRunner();
+    runner.binary = undefined;
+    runner.execHandler = () => ({ authenticated: false });
+    const channel = dingtalkPersonalChannel({ runner });
+    expect(channel.setup?.actions).toContain("install");
+
+    const before = await channel.setup?.check();
+    expect(before?.checks).toEqual([
+      { id: "dws_installed", state: "missing" },
+      { id: "dws_logged_in", state: "unknown" },
+    ]);
+
+    await channel.setup?.act?.("install");
+    expect(runner.installCalls).toBe(1);
+
+    const after = await channel.setup?.check();
+    expect(after?.checks).toEqual([
+      { id: "dws_installed", state: "ok" },
+      { id: "dws_logged_in", state: "missing" },
+    ]);
   });
 });

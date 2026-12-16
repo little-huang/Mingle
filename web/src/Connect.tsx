@@ -595,6 +595,7 @@ const SETUP_ACTIONS: Record<string, string[]> = {
   "full_disk_access.unknown": ["open_messages"],
   automation: ["allow_automation"],
   "automation.denied": ["open_automation"],
+  dws_installed: ["install"],
   dws_logged_in: ["login"],
   "dws_logged_in.denied": ["login"],
 };

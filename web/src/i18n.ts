@@ -307,6 +307,7 @@ const en = {
   "setup.action.login": "Sign in with DingTalk QR",
   "setup.waiting.login": "Scan the QR code in DingTalk to sign in…",
   "setup.action.install": "Install DWS CLI",
+  "setup.waiting.install": "Installing DingTalk Workspace CLI (dws)…",
   "dingtalk-personal.intro":
     "{name} connects through your own DingTalk account via DWS CLI. Messages go out from your account with DingTalk's AI badge—no bot creation or admin approval needed.",
   "dingtalk-personal.how": "Reply from your own DingTalk account (AI badge)",
@@ -316,7 +317,7 @@ const en = {
   "dingtalk-personal.why.dws_installed": "Mingle Ding uses the official dws CLI to listen and send from your account.",
   "dingtalk-personal.why.dws_logged_in": "Authorizes local access to your DingTalk chats without a server.",
   "dingtalk-personal.how.dws_installed":
-    "Install dws (macOS: brew install dingtalk/tap/dws or official release) and reopen this step.",
+    "Click Install DWS CLI below, or install manually (macOS: brew install dingtalk/tap/dws or npm i -g dingtalk-workspace-cli).",
   "dingtalk-personal.how.dws_logged_in": "Click Sign in with DingTalk QR and confirm on your phone.",
   "dingtalk-personal.connectHint": "New groups default to Draft Approval mode so nothing is sent before you review it.",
   "dingtalk-personal.done":
@@ -1360,7 +1361,8 @@ const zh: Record<MessageKey, string> = {
   "setup.waiting.allow_automation": "在 macOS 弹出的窗口里点「好」…",
   "setup.action.login": "钉钉扫码登录 DWS",
   "setup.waiting.login": "请在钉钉中扫码确认授权…",
-  "setup.action.install": "安装 DWS 命令行",
+  "setup.action.install": "一键安装 DWS",
+  "setup.waiting.install": "正在自动安装钉钉命令行（dws），请稍候…",
   "dingtalk-personal.intro":
     "{name} 通过官方 DWS 命令行接入你自己的钉钉账号，以本人身份直接回复已有群和单聊（带「通过 AI 发送」角标），无需建机器人、无需管理员审批。",
   "dingtalk-personal.how": "本人账号回复（带 AI 角标）",
@@ -1369,7 +1371,8 @@ const zh: Record<MessageKey, string> = {
   "dingtalk-personal.check.dws_logged_in": "扫码登录钉钉账号",
   "dingtalk-personal.why.dws_installed": "Mingle Ding 通过官方 dws 监听个人消息并代你发送。",
   "dingtalk-personal.why.dws_logged_in": "授权本地读取和回复你的钉钉消息，不经过任何第三方服务器。",
-  "dingtalk-personal.how.dws_installed": "先在终端安装 dws（macOS 可用 brew 或官方安装包），装完后页面会自动打勾。",
+  "dingtalk-personal.how.dws_installed":
+    "点下方「一键安装 DWS」自动安装（也可手动执行 brew install dingtalk/tap/dws），装完自动打勾。",
   "dingtalk-personal.how.dws_logged_in": "点击「钉钉扫码登录 DWS」，用手机钉钉扫码确认即可。",
   "dingtalk-personal.connectHint": "新加入的群默认进入「先出草稿确认」模式，审核满意后再按群开自动。",
   "dingtalk-personal.done": "已连接。可到「规则与草稿」页设置监听时长（1分/5分/1小时）、禁发黑名单和自动回复群。",

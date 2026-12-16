@@ -56,8 +56,58 @@ const POLL_OVERLAP_MS = 2 * 60_000;
 const DEFAULT_COALESCE_WINDOW_MS = 150;
 const DEFAULT_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_RETRY_DELAY_MS = 2_000;
+const DEFAULT_STREAM_HEALTH_INTERVAL_MS = 10 * 60_000;
+const DEFAULT_STREAM_HEALTH_RETRY_WAIT_MS = 60_000;
 const MAX_POST_READY_BACKOFF_MS = 30_000;
 const READY_LINE_PATTERN = /\[event\]\s+ready\b/;
+
+/** Evaluates `dws event status --format json` to detect silently wedged personal streams. */
+export function evaluateDwsStreamStatus(
+  payload: unknown,
+  targetPids: ReadonlySet<number>,
+): { readonly ok: boolean; readonly detail: string } {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, detail: "invalid status payload" };
+  }
+  const bus = (payload as Record<string, unknown>).bus;
+  if (!bus || typeof bus !== "object" || Array.isArray(bus)) {
+    return { ok: false, detail: "missing bus object" };
+  }
+  const busRec = bus as Record<string, unknown>;
+  const entry = busRec.entry as Record<string, unknown> | undefined;
+  const entryState = typeof entry?.state === "string" ? entry.state : undefined;
+  if (entryState !== "running") {
+    return { ok: false, detail: `bus entry state=${String(entryState)}` };
+  }
+  const live = busRec.live as Record<string, unknown> | undefined;
+  if (!live || typeof live !== "object") {
+    return { ok: false, detail: "bus live status unavailable" };
+  }
+  const sourceState = (live.source_state as Record<string, unknown> | undefined)?.state;
+  if (sourceState !== "connected") {
+    return { ok: false, detail: `source_state=${String(sourceState)}` };
+  }
+  if (targetPids.size === 0) {
+    return { ok: true, detail: "ok bus=running src=connected" };
+  }
+  const consumers = Array.isArray(live.consumers) ? live.consumers : [];
+  const gotEvents = new Set<string>();
+  for (const item of consumers) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const pid = typeof rec.pid === "number" ? rec.pid : Number(rec.pid);
+    if (!targetPids.has(pid)) continue;
+    const types = Array.isArray(rec.event_types) ? rec.event_types : [];
+    for (const t of types) {
+      if (typeof t === "string") gotEvents.add(t);
+    }
+  }
+  const missing = DWS_STREAM_EVENTS.filter((e) => !gotEvents.has(e));
+  if (missing.length > 0) {
+    return { ok: false, detail: `missing events=${missing.join(",")}` };
+  }
+  return { ok: true, detail: `ok bus=running src=connected events=${gotEvents.size}` };
+}
 
 const CAPABILITIES: Capabilities = {
   quoteReply: true,
@@ -83,6 +133,10 @@ export interface DingtalkPersonalOptions {
   readonly readyTimeoutMs?: number;
   /** Default delay (ms) between retries when `dws` omits `retry_after_seconds`. Default 2_000. */
   readonly retryDelayMs?: number;
+  /** Interval (ms) to run `dws event status --format json` self-health check while streaming. Default 10 min (0 disables). */
+  readonly streamHealthIntervalMs?: number;
+  /** Confirmation recheck delay (ms) after a first suspect health check before restarting stream. Default 60s. */
+  readonly streamHealthRetryWaitMs?: number;
   /** Optional `dws --profile` target. */
   readonly profile?: string;
 }
@@ -100,6 +154,11 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
   const coalesceWindowMs = Math.max(0, options.coalesceWindowMs ?? DEFAULT_COALESCE_WINDOW_MS);
   const readyTimeoutMs = Math.max(10, options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  const streamHealthIntervalMs =
+    options.streamHealthIntervalMs !== undefined
+      ? Math.max(0, options.streamHealthIntervalMs)
+      : DEFAULT_STREAM_HEALTH_INTERVAL_MS;
+  const streamHealthRetryWaitMs = Math.max(10, options.streamHealthRetryWaitMs ?? DEFAULT_STREAM_HEALTH_RETRY_WAIT_MS);
   const defaultProfile = options.profile;
 
   const profileFlags = (profile?: string): string[] => {
@@ -108,7 +167,7 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
   };
 
   const setup: ChannelSetup = {
-    actions: ["login"],
+    actions: ["install", "login"],
 
     async check() {
       const bin = await runner.findBinary().catch(() => undefined);
@@ -130,6 +189,13 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
     },
 
     async act(action: string) {
+      if (action === "install") {
+        if (!runner.installDws) {
+          throw new Error("Automatic dws installation is not available in this environment");
+        }
+        await runner.installDws();
+        return;
+      }
       if (action === "login") {
         await runner.execJson(["auth", "login", "--format", "json", ...profileFlags()], {
           timeoutMs: 180_000,
@@ -270,6 +336,7 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
       let readyTimer: NodeJS.Timeout | undefined;
       let retryTimer: NodeJS.Timeout | undefined;
       let pollTimer: NodeJS.Timeout | undefined;
+      let healthTimer: NodeJS.Timeout | undefined;
       let polling = false;
       let pollStartedAt = now();
 
@@ -289,6 +356,10 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
         if (pollTimer) {
           clearTimeout(pollTimer);
           pollTimer = undefined;
+        }
+        if (healthTimer) {
+          clearTimeout(healthTimer);
+          healthTimer = undefined;
         }
       };
 
@@ -470,6 +541,49 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
             const line = queuedStdoutLines.shift();
             if (line !== undefined) processStdoutLine(line);
           }
+          scheduleHealthCheck(0);
+        };
+
+        const scheduleHealthCheck = (strikes: number) => {
+          if (streamHealthIntervalMs <= 0 || settled || closed || gen !== generation) return;
+          if (healthTimer) clearTimeout(healthTimer);
+          const delay = strikes > 0 ? streamHealthRetryWaitMs : streamHealthIntervalMs;
+          healthTimer = setTimeout(() => {
+            healthTimer = undefined;
+            void runHealthCheck(strikes);
+          }, delay);
+          healthTimer.unref?.();
+        };
+
+        const runHealthCheck = async (strikes: number) => {
+          if (!ready || settled || closed || gen !== generation || activeStream !== handle) return;
+          const targetPids = new Set<number>();
+          if (typeof handle.pid === "number" && handle.pid > 0) {
+            targetPids.add(handle.pid);
+            const children = (await runner.listChildPids?.(handle.pid).catch(() => [])) ?? [];
+            for (const c of children) targetPids.add(c);
+          }
+          let healthy = false;
+          try {
+            const statusPayload = await runner.execJson(["event", "status", "--format", "json", ...pFlags], {
+              timeoutMs: 15_000,
+            });
+            healthy = evaluateDwsStreamStatus(statusPayload, targetPids).ok;
+          } catch {
+            healthy = false;
+          }
+          if (settled || closed || gen !== generation || activeStream !== handle) return;
+          if (healthy) {
+            scheduleHealthCheck(0);
+            return;
+          }
+          const nextStrikes = strikes + 1;
+          if (nextStrikes < 2) {
+            scheduleHealthCheck(nextStrikes);
+            return;
+          }
+          // Confirmed wedged stream on two consecutive checks: stop gracefully so settle() reconnects.
+          void handle.stop().catch(() => {});
         };
 
         const onStderrChunk = (chunk: Buffer | string) => {
@@ -511,6 +625,10 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
           if (readyTimer) {
             clearTimeout(readyTimer);
             readyTimer = undefined;
+          }
+          if (healthTimer) {
+            clearTimeout(healthTimer);
+            healthTimer = undefined;
           }
           if (activeStream === handle) activeStream = undefined;
           if (closed || gen !== generation) return;
