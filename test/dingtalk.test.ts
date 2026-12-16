@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -194,19 +195,104 @@ describe("dingtalk connection", () => {
     }
   });
 
-  it("stops the closed socket's heartbeat before reconnecting", async () => {
+  it("keeps one socket and one heartbeat when reconnects overlap", async () => {
     vi.useFakeTimers();
     try {
       const stream = fakeStream();
       const client = stream.client as typeof stream.client & {
         heartbeatIntervallId?: ReturnType<typeof setInterval>;
+        socket?: EventEmitter & { readyState: number; terminate(): void };
+        _connect?: () => Promise<void>;
       };
+      const sockets: NonNullable<typeof client.socket>[] = [];
       let pings = 0;
-      client.connect = async () => {
-        // like dingtalk-stream on open: a keep-alive timer pinging whatever socket is current
+      // like dingtalk-stream: connect() goes through _connect(), which replaces the current socket;
+      // on open it starts a keep-alive timer that pings whichever socket is current by then
+      client._connect = async () => {
+        const socket = Object.assign(new EventEmitter(), {
+          readyState: 0,
+          terminate() {
+            socket.readyState = 3;
+          },
+        });
+        socket.on("open", () => {
+          socket.readyState = 1;
+          client.heartbeatIntervallId = setInterval(() => {
+            if (client.socket?.readyState === 0) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+            pings += 1;
+          }, 8_000);
+        });
+        client.socket = socket;
+        sockets.push(socket);
+      };
+      client.connect = () => client._connect!();
+      const connection = await dingtalkChannel({
+        api: dingtalkApi(
+          fakeHttp({ "/v1.0/oauth2/accessToken": () => ({ accessToken: "tok", expireIn: 7200 }) }).fetchImpl,
+        ),
+        createClient: () => client,
+      }).connect(
+        { clientId: "ding1", clientSecret: "sec", name: "Alex" },
+        { onMessage: () => {}, onState: () => {}, onMembership: () => {} },
+      );
+      sockets[0]!.emit("open");
+      // the library's reconnect and the watchdog both start an attempt
+      await Promise.all([client.connect(), client.connect()]);
+      sockets[1]!.emit("open"); // the older attempt opens after the newer one began connecting
+      await vi.advanceTimersByTimeAsync(8_000); // threw "readyState 0 (CONNECTING)" before the fix
+      expect(pings).toBe(0);
+      expect(sockets.map((s) => s.readyState)).toEqual([3, 3, 0]);
+      sockets[2]!.emit("open");
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(pings).toBe(1); // one timer, for the socket that is up
+      await connection.close();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not overlap watchdog with backoff retry, skips connect when healthy, and gracefully closes OPEN sockets", async () => {
+    vi.useFakeTimers();
+    try {
+      let attempts = 0;
+      const closeCalls: number[] = [];
+      const terminateCalls: number[] = [];
+      const stream = fakeStream();
+      const client = stream.client as typeof stream.client & {
+        connected?: boolean;
+        heartbeatIntervallId?: ReturnType<typeof setInterval>;
+        socket?: EventEmitter & { readyState: number; close(code?: number): void; terminate(): void };
+        _connect?: () => Promise<void>;
+      };
+      let heartbeatTicks = 0;
+      const makeSocket = (id: number) => {
+        const s = Object.assign(new EventEmitter(), {
+          readyState: 1,
+          close() {
+            closeCalls.push(id);
+            s.readyState = 2;
+          },
+          terminate() {
+            terminateCalls.push(id);
+            s.readyState = 3;
+          },
+        });
+        return s;
+      };
+      client._connect = async () => {
+        const sock = makeSocket(attempts);
+        client.socket = sock;
+        client.connected = true;
         client.heartbeatIntervallId = setInterval(() => {
-          pings += 1;
+          heartbeatTicks += 1;
         }, 8_000);
+      };
+      client.connect = async () => {
+        attempts += 1;
+        // attempts 2..6 fail so backoff reaches 32s (> 30s watchdog interval)
+        if (attempts >= 2 && attempts <= 6) throw new Error("network down");
+        await client._connect!();
       };
       const connection = await dingtalkChannel({
         api: dingtalkApi(
@@ -217,9 +303,35 @@ describe("dingtalk connection", () => {
         { clientId: "ding1", clientSecret: "sec", name: "Alex" },
         { onMessage: () => {}, onState: () => {}, onMembership: () => {} },
       );
-      await client.connect(); // the library reconnecting after its socket closed
-      await vi.advanceTimersByTimeAsync(8_000);
-      expect(pings).toBe(1); // one timer, not the old one too
+      expect(attempts).toBe(1);
+      // Calling connect() while already connected must NOT kill the healthy socket.
+      await client.connect();
+      expect(attempts).toBe(1);
+      expect(closeCalls).toEqual([]);
+
+      // Simulate socket drop: close listener clears heartbeat and schedules 1s reconnect.
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      client.connected = false;
+      client.socket!.emit("close");
+      await vi.advanceTimersByTimeAsync(1_000); // attempt 2 fails -> retry in 1s
+      await vi.advanceTimersByTimeAsync(1_000); // attempt 3 fails -> retry in 2s
+      await vi.advanceTimersByTimeAsync(2_000); // attempt 4 fails -> retry in 4s
+      await vi.advanceTimersByTimeAsync(4_000); // attempt 5 fails -> retry in 8s
+      await vi.advanceTimersByTimeAsync(8_000); // attempt 6 fails -> retry in 16s
+      expect(attempts).toBe(6);
+      // Advance 15s (crosses 30s watchdog tick while retryTimer is pending): watchdog must NOT fire a duplicate connect.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(attempts).toBe(6);
+      expect(heartbeatTicks).toBe(0); // heartbeat cleared immediately on close
+      // 1s later retryTimer fires attempt 7 -> recovers!
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(attempts).toBe(7);
+      expect(client.connected).toBe(true);
+      // Retiring the previous OPEN socket sent graceful close(1000) before the 2s terminate fallback.
+      expect(closeCalls).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(terminateCalls).toEqual([1]);
+      errors.mockRestore();
       await connection.close();
     } finally {
       vi.clearAllTimers();

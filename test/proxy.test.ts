@@ -528,6 +528,7 @@ describe("admin proxy API and Mingle integration", () => {
     expect(seenEnvs[0]?.HTTPS_PROXY).toBe("socks5://alice:s3cr3tPass@127.0.0.1:1080");
     expect(seenEnvs[0]?.NO_PROXY).toContain("corp.internal");
     expect(seenEnvs[0]?.NO_PROXY).toContain("127.0.0.1");
+    expect(seenEnvs[0]?.NO_PROXY).toContain("*.dingtalk.com");
 
     // Agent's own env var overrides Mingle's global manual proxy.
     await current.admin("PUT", `/v1/admin/agents/${current.agentId}/env/HTTPS_PROXY`, {

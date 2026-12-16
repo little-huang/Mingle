@@ -128,8 +128,19 @@ export interface StreamClientLike {
   disconnect(): void;
   /** False while the socket is down (dingtalk-stream's `DWClient.connected`). */
   connected?: boolean;
+  /** dingtalk-stream's runtime config (autoReconnect defaults true and races with our controller). */
+  config?: { autoReconnect?: boolean };
   /** dingtalk-stream's keep-alive timer, left running when its socket closes. */
-  heartbeatIntervallId?: ReturnType<typeof setInterval>;
+  heartbeatIntervallId?: ReturnType<typeof setInterval> | undefined;
+  /** dingtalk-stream's current socket, and the private step that opens a new one in its place. */
+  socket?: {
+    readyState?: number;
+    removeAllListeners(): unknown;
+    on(event: string, listener: (...args: unknown[]) => void): unknown;
+    close?: (code?: number, reason?: string) => void;
+    terminate(): void;
+  };
+  _connect?: () => Promise<void>;
 }
 
 export function dingtalkApi(fetchImpl: Fetch = fetch) {
@@ -352,36 +363,92 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
       const robotCode = credentials.robotCode ?? keys.appKey;
       await api.token(keys.appKey, keys.appSecret);
       const client = create({ clientId: keys.appKey, clientSecret: keys.appSecret });
+      if (client.config) client.config.autoReconnect = false;
       // dingtalk-stream reconnects via `setTimeout(this.connect)` and drops the promise, so one
       // failed endpoint fetch (a network blip) leaves inbound dead for good while sends still
       // work (2026-11-27: TLS error at 11:18, messages @-ing the bot never arrived). Its endpoint
       // fetch also has no timeout and can hang just as silently (same day, 13:06-14:10: no socket,
-      // no error). So retry failures with backoff, and every 30 s reconnect a socket that is down
-      // with no attempt running, or whose attempt has been stuck for over a minute.
-      // dingtalk-stream also never clears the old socket's heartbeat timer, which then pings the
-      // new socket while it is still connecting and throws, crashing Mingle (15:06), so clear it
-      // before each reconnect.
-      const connectOnce = client.connect.bind(client);
+      // no error). And if its built-in autoReconnect, a backoff retry timer, and the watchdog all
+      // race during a blip, a late timer kills the freshly-recovered healthy socket via terminate(),
+      // leaving a half-open zombie socket on DingTalk's gateway that causes 60 s ACK-timeout delays
+      // (2026-12-16 11:11–11:22). So autoReconnect is disabled above and all reconnects go through
+      // one single-flight controller:
+      // 1. Track one `retryTimer`, cancel it on every connect/close, and skip connect() when already connected.
+      // 2. Always clear `heartbeatIntervallId` on socket close/retire so dead sockets stop firing terminate().
+      // 3. Gracefully send WebSocket close(1000) when retiring an OPEN socket (with a 2 s terminate fallback)
+      //    so DingTalk immediately drops the old gateway route instead of waiting 60 s for ACK timeout.
       let closed = false;
       let retryMs = 1_000;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
       let attemptSince: number | undefined;
+      const clearHeartbeat = () => {
+        if (client.heartbeatIntervallId !== undefined) {
+          clearInterval(client.heartbeatIntervallId);
+          client.heartbeatIntervallId = undefined;
+        }
+      };
+      const cancelRetry = () => {
+        if (retryTimer !== undefined) {
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
+        }
+      };
+      const scheduleRetry = (delayMs: number) => {
+        if (closed || client.connected === true || retryTimer !== undefined) return;
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          void client.connect();
+        }, delayMs);
+        retryTimer.unref?.();
+      };
+      const retireSocket = (previous: StreamClientLike["socket"]) => {
+        clearHeartbeat();
+        if (!previous) return;
+        previous.removeAllListeners();
+        previous.on("error", () => {}); // terminating a socket that is still connecting emits one
+        if (previous.readyState === 1 && typeof previous.close === "function") {
+          try {
+            previous.close(1000, "reconnecting");
+          } catch {}
+          const killer = setTimeout(() => {
+            try {
+              previous.terminate();
+            } catch {}
+          }, 2_000);
+          killer.unref?.();
+        } else {
+          previous.terminate();
+        }
+      };
+      const openSocket = client._connect?.bind(client);
+      if (openSocket) {
+        client._connect = async () => {
+          retireSocket(client.socket);
+          await openSocket();
+          const sock = client.socket;
+          sock?.on?.("close", () => {
+            if (client.socket !== sock) return;
+            clearHeartbeat();
+            if (!closed) scheduleRetry(1_000);
+          });
+        };
+      }
+      const connectOnce = client.connect.bind(client);
       client.connect = async () => {
-        if (closed) return;
+        if (closed || client.connected === true) {
+          cancelRetry();
+          return;
+        }
+        cancelRetry();
         const started = Date.now();
         attemptSince = started;
-        clearInterval(client.heartbeatIntervallId);
         try {
           await connectOnce();
           retryMs = 1_000;
         } catch (error) {
           if (closed || attemptSince !== started) return;
           console.error(`dingtalk stream reconnect failed, retrying in ${retryMs / 1000}s:`, error);
-          clearTimeout(retryTimer);
-          retryTimer = setTimeout(() => {
-            retryTimer = undefined;
-            if (!closed) void client.connect();
-          }, retryMs);
+          scheduleRetry(retryMs);
           retryMs = Math.min(retryMs * 2, 60_000);
         } finally {
           if (attemptSince === started) attemptSince = undefined;
@@ -389,6 +456,7 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
       };
       const watchdog = setInterval(() => {
         if (closed || client.connected !== false) return;
+        if (retryTimer !== undefined) return;
         if (attemptSince !== undefined && Date.now() - attemptSince < 60_000) return;
         console.error(
           attemptSince === undefined
@@ -703,8 +771,8 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
 
         async close() {
           closed = true;
-          clearTimeout(retryTimer);
-          retryTimer = undefined;
+          cancelRetry();
+          clearHeartbeat();
           clearInterval(watchdog);
           client.disconnect();
         },

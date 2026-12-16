@@ -79,16 +79,35 @@ describe("lines", () => {
     expect(front.join("\n")).not.toContain("Can you look at signup too?");
     expect(mingle.store.task(agentId, task)?.status).toBe("in_progress");
 
-    // The summary reaches the main session with its next input, not as a turn of its own.
-    const turns = front.length;
-    await new Promise((r) => setTimeout(r, 200));
-    expect(front).toHaveLength(turns);
-    await until(() => !mingle.runtime(agentId)?.busy);
-    channel.receive({ text: "@Alex thanks" });
-    await until(() => front.length > turns);
-    expect(front.at(-1)).toContain("Learned: run pnpm test:web.");
+    // Local patch: the summary wakes the main session right away without waiting for another chat message.
+    await until(() => front.some((input) => input.includes("Learned: run pnpm test:web.")));
+    expect(front.join("\n")).toContain(`Task ${task} ("Fix the login") is done`);
     // Nothing was left unanswered or nudged.
     expect(front.join("\n")).not.toContain("Not answered yet");
+  });
+
+  it("falls back to an owner note when a line finishes while the agent is paused", async () => {
+    current = await rig(async () => {});
+    const { mingle, channel, agentId } = current;
+    channel.receive({ text: "@Alex start paused job" });
+    await until(() => mingle.store.agentChats(agentId).length > 0);
+    const chat = mingle.store.agentChats(agentId)[0] as { id: string };
+    const from = mingle.store.chatMessages(chat.id, 1)[0]?.id as string;
+    const task = mingle.store.createLineTask({
+      agentId,
+      title: "Paused job",
+      fromMessage: from,
+      fromChat: chat.id,
+      brief: "work",
+    });
+    await mingle.pauseAgent(agentId);
+    mingle.doneTask(agentId, task.id, "Finished while paused.");
+    expect(
+      mingle.store
+        .ownerNotes(agentId)
+        .map((n) => n.body)
+        .join("\n"),
+    ).toContain("Finished while paused.");
   });
 
   it("keeps a line to its task, and only lines finish tasks", async () => {

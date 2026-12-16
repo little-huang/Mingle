@@ -425,7 +425,7 @@ export class Mingle {
       baseEnv: () => this.harnessProxyEnv(),
       agentEnv: (id) => this.agentEnv(id),
       ...(options.lineSettleMs !== undefined ? { settleMs: options.lineSettleMs } : {}),
-      note: (id, body) => this.store.addOwnerNote(id, body),
+      note: (id, body) => this.wakeWithLineNote(id, body),
       unanswered: (task) => {
         const agent = this.store.agent(task.agentId);
         return this.store
@@ -691,9 +691,14 @@ export class Mingle {
       }
     }
 
-    this.activeProxy = resolved;
-    this.options.proxy?.apply(resolved);
-    return { settings, system, resolved, authMissing };
+    // DingTalk is a direct domestic service; bypassing the local proxy avoids proxy node switches
+    // dropping the Stream WebSocket and leaving half-open zombie connections on DingTalk's gateway.
+    const effectiveProxy = resolved
+      ? { ...resolved, bypass: [...new Set([...resolved.bypass, "*.dingtalk.com"])] }
+      : null;
+    this.activeProxy = effectiveProxy;
+    this.options.proxy?.apply(effectiveProxy);
+    return { settings, system, resolved: effectiveProxy, authMissing };
   }
 
   /** Proxy variables injected below agent env vars when `passToHarness` is enabled. */
@@ -3292,16 +3297,29 @@ export class Mingle {
     return this.store.setTaskStatus(agentId, before.id, status) as Task;
   }
 
-  /** A line finished its task: the summary reaches the main session with its next input. */
+  /**
+   * Wake the main session right away when a line finishes or fails, instead of waiting for the next
+   * chat message. Falls back to a persisted owner note when paused or offline so nothing is lost.
+   */
+  private wakeWithLineNote(agentId: string, body: string): void {
+    const runtime = this.runtimes.get(agentId);
+    if (runtime && !this.paused.has(agentId)) {
+      runtime.enqueueText(body);
+      return;
+    }
+    this.store.addOwnerNote(agentId, body);
+  }
+
+  /** A line finished its task: wake the main session right away with the summary. */
   doneTask(agentId: string, taskId: string, summary: string): Task {
     const task = this.store.task(agentId, taskId);
     if (!task) throw notFound("task", taskId);
     const text = summary.trim();
     this.store.setTaskStatus(agentId, task.id, "done");
     if (text) this.store.updateLine(task.id, { summary: text.slice(0, 4000) });
-    this.store.addOwnerNote(
+    this.wakeWithLineNote(
       agentId,
-      `[mingle] Task ${task.id} ("${task.title}") is done; your line already answered in the chat.${text ? ` Its summary:\n${text.slice(0, 2000)}` : ""}\nWrite into MEMORY.md and notes/ what you will need later.`,
+      `[mingle] Task ${task.id} ("${task.title}") is done; your line already answered in the chat.${text ? ` Its summary:\n${text.slice(0, 2000)}` : ""}\nWrite into MEMORY.md and notes/ what you will need later, and take any planned follow-up step (if none is needed, do not send a duplicate reply to the chat).`,
     );
     return this.store.task(agentId, task.id) as Task;
   }
