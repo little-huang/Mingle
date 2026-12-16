@@ -86,11 +86,23 @@ export class DingWatchdog {
       byChat.set(task.fromChat, list);
     }
 
-    const pendingDrafts = this.deps.store.drafts(agentId, "pending");
+    const allDrafts = this.deps.store.drafts(agentId);
+    const { config: dingCfg, explicit: hasDingCfg } = this.deps.store.dingConfig(agentId);
     let nudged = 0;
 
     for (const [chatId, tasks] of byChat) {
-      if (this.deps.store.chatOutboundPolicy(chatId) === "exclude") continue;
+      const chat = this.deps.store.agentChat(agentId, chatId);
+      const connection = chat ? this.deps.store.connection(chat.connectionId) : undefined;
+      const isPersonal = (connection?.platform as string) === "dingtalk-personal";
+      const explicitPolicy = this.deps.store.chatOutboundPolicy(chatId);
+      const effectivePolicy =
+        explicitPolicy ??
+        (chat && (isPersonal || hasDingCfg)
+          ? chat.kind === "dm"
+            ? dingCfg.outbound.defaultNewDmMode
+            : dingCfg.outbound.defaultNewGroupMode
+          : "auto");
+      if (effectivePolicy === "exclude" || effectivePolicy === "nosend") continue;
       const hasOpen = tasks.some(
         (t) =>
           t.status === "todo" || t.status === "in_progress" || t.lineState === "queued" || t.lineState === "running",
@@ -106,15 +118,15 @@ export class DingWatchdog {
       const lastSpokeAt = this.deps.store.lastSpokeAt(chatId) ?? 0;
       if (lastSpokeAt >= latestDoneAt) continue;
 
-      // Already waiting in the owner's draft approval queue after completion: no need to nudge.
-      const hasPendingDraft = pendingDrafts.some((d) => d.chatId === chatId && d.createdAt >= latestDoneAt);
-      if (hasPendingDraft) continue;
+      // Any draft created after completion (pending, sent, or explicitly discarded by the owner) counts as handled.
+      const hasDraftSince = allDrafts.some((d) => d.chatId === chatId && d.createdAt >= latestDoneAt);
+      if (hasDraftSince) continue;
 
       const dedupeKey = `${agentId}:${chatId}:${latestDoneAt}`;
-      if (this.nudgedWrapups.has(dedupeKey)) continue;
+      if (this.nudgedWrapups.has(dedupeKey) || this.deps.store.hasWatchdogNudge(agentId, dedupeKey)) continue;
       rememberBounded(this.nudgedWrapups, dedupeKey);
+      this.deps.store.markWatchdogNudge(agentId, dedupeKey);
 
-      const chat = this.deps.store.agentChat(agentId, chatId);
       const chatLabel = chat?.name ? `${chat.name} (${chatId})` : chatId;
       const titles = done
         .slice(-5)

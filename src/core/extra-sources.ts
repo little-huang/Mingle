@@ -37,15 +37,19 @@ const BASELINE_SENTINEL = "__baseline__";
 const FIRST_RUN_MINUTES_LOOKBACK_MS = 2 * 3_600_000;
 const DWS_PATROL_TIMEOUT_MS = 25_000;
 
-export function parseDwsMinutes(payload: unknown): PatrolMinuteItem[] {
-  if (!payload || typeof payload !== "object") return [];
-  const data = (payload as { data?: unknown }).data;
+/** Returns `null` on error/malformed payloads so callers fail closed instead of poisoning baseline dedup. */
+export function parseDwsMinutes(payload: unknown): PatrolMinuteItem[] | null {
+  if (!payload || typeof payload !== "object") return null;
+  const record = payload as { ok?: unknown; data?: unknown; minutes?: unknown };
+  if (record.ok === false) return null;
+  const data = record.data;
   const list =
     data && typeof data === "object" && Array.isArray((data as { minutes?: unknown }).minutes)
       ? (data as { minutes: unknown[] }).minutes
-      : Array.isArray((payload as { minutes?: unknown }).minutes)
-        ? (payload as { minutes: unknown[] }).minutes
-        : [];
+      : Array.isArray(record.minutes)
+        ? record.minutes
+        : null;
+  if (!list) return null;
   const out: PatrolMinuteItem[] = [];
   for (const raw of list) {
     if (!raw || typeof raw !== "object") continue;
@@ -60,15 +64,19 @@ export function parseDwsMinutes(payload: unknown): PatrolMinuteItem[] {
   return out;
 }
 
-export function parseDwsTodos(payload: unknown): PatrolTodoItem[] {
-  if (!payload || typeof payload !== "object") return [];
-  const data = (payload as { data?: unknown }).data;
+/** Returns `null` on error/malformed payloads so callers fail closed instead of poisoning baseline dedup. */
+export function parseDwsTodos(payload: unknown): PatrolTodoItem[] | null {
+  if (!payload || typeof payload !== "object") return null;
+  const record = payload as { ok?: unknown; data?: unknown; todos?: unknown };
+  if (record.ok === false) return null;
+  const data = record.data;
   const list =
     data && typeof data === "object" && Array.isArray((data as { todos?: unknown }).todos)
       ? (data as { todos: unknown[] }).todos
-      : Array.isArray((payload as { todos?: unknown }).todos)
-        ? (payload as { todos: unknown[] }).todos
-        : [];
+      : Array.isArray(record.todos)
+        ? record.todos
+        : null;
+  if (!list) return null;
   const out: PatrolTodoItem[] = [];
   for (const raw of list) {
     if (!raw || typeof raw !== "object") continue;
@@ -169,6 +177,10 @@ export class DingExtraSources {
       timeoutMs: DWS_PATROL_TIMEOUT_MS,
     });
     const items = parseDwsMinutes(payload);
+    if (!items) {
+      this.log(`extra-sources minutes patrol returned unexpected payload for ${agentId}; skipping baseline update`);
+      return;
+    }
     const seen = this.store.patrolSeenIds(agentId, "minutes");
     const hasBaseline = seen.has(BASELINE_SENTINEL);
 
@@ -196,10 +208,17 @@ export class DingExtraSources {
   }
 
   private async patrolTodos(agentId: string): Promise<void> {
-    const payload = await this.dws.execJson(["todo", "+get-my-tasks", "--status", "false", "--format", "json"], {
-      timeoutMs: DWS_PATROL_TIMEOUT_MS,
-    });
+    const payload = await this.dws.execJson(
+      ["todo", "+get-my-tasks", "--all", "--status", "false", "--format", "json"],
+      {
+        timeoutMs: DWS_PATROL_TIMEOUT_MS,
+      },
+    );
     const items = parseDwsTodos(payload);
+    if (!items) {
+      this.log(`extra-sources todo patrol returned unexpected payload for ${agentId}; skipping baseline update`);
+      return;
+    }
     const seen = this.store.patrolSeenIds(agentId, "todo");
     const hasBaseline = seen.has(BASELINE_SENTINEL);
 

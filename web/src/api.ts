@@ -180,6 +180,18 @@ export interface OutboundDraft {
   resolvedAt: number | null;
 }
 
+export interface ReplyWatchItem {
+  id: string;
+  lineTaskId: string | null;
+  summary: string;
+  sentMessageIds: string[];
+  ackCompletes: boolean;
+  urgency: FollowUpUrgency;
+  status: "watching" | "replied" | "chased_max" | "completed" | "cancelled";
+  lastActivityAt: number;
+  createdAt: number;
+}
+
 export interface ReplyWatch {
   id: string;
   agentId: string;
@@ -197,6 +209,7 @@ export interface ReplyWatch {
   lastActivityAt: number;
   nextCheckAt: number;
   backoffIndex: number;
+  items: ReplyWatchItem[];
   createdAt: number;
   updatedAt: number;
 }
@@ -870,6 +883,6 @@ export const api = {
   updateReplyWatch: (
     id: string,
     watchId: string,
-    patch: { status?: ReplyWatch["status"]; urgency?: FollowUpUrgency },
+    patch: { itemId?: string; status?: ReplyWatch["status"]; urgency?: FollowUpUrgency },
   ) => call<{ watch: ReplyWatch }>("PATCH", `/v1/admin/agents/${id}/reply-watches/${watchId}`, patch),
 };

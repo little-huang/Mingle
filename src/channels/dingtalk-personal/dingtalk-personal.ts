@@ -582,8 +582,12 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
             scheduleHealthCheck(nextStrikes);
             return;
           }
-          // Confirmed wedged stream on two consecutive checks: stop gracefully so settle() reconnects.
-          void handle.stop().catch(() => {});
+          // Confirmed wedged stream on two consecutive checks: stop gracefully, then force settle() so
+          // a hung process that ignores SIGTERM still triggers a fresh reconnect.
+          void handle
+            .stop()
+            .catch(() => {})
+            .finally(() => settle("stream health check failed"));
         };
 
         const onStderrChunk = (chunk: Buffer | string) => {

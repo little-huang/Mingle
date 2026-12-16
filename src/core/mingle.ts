@@ -2101,51 +2101,52 @@ export class Mingle {
           (parent ? this.store.messageByPlatformId(parent.id, inbound.replyTo) : undefined))
         : undefined;
     const replyTo = quoted?.id ?? null;
-    // Advance any active multi-item reply watch in this chat when another human replies (3-level matching).
-    let matchedWatchLineTaskId: string | null = null;
-    let watchReplyTriggered = false;
-    if (!owner && !bot && applyDingRules && !inbound.earlier) {
-      const watches = this.store
-        .replyWatches(connection.agentId, "watching")
-        .filter((w) => w.chatId === chat.id && (!w.targetPlatformId || w.targetPlatformId === inbound.sender.id));
-      const ackOnly = isAckMessage(inbound.text, dingCfg.noise.ackWords);
-      const quotedIds = [inbound.replyTo, quoted?.id, quoted?.platformId];
-      for (const w of watches) {
-        const match = matchReplyWatchInbound(w, { quotedIds, text: inbound.text, ackOnly });
-        if (match.kind === "matched") {
-          if (match.item.lineTaskId && !matchedWatchLineTaskId) matchedWatchLineTaskId = match.item.lineTaskId;
-          if (ackOnly && !match.item.ackCompletes) {
-            this.store.touchReplyWatchItem(w.id, match.item.id, inbound.sentAt);
-          } else {
-            this.store.closeReplyWatchItem(w.id, match.item.id, "replied", inbound.sentAt);
-            if (!ackOnly) watchReplyTriggered = true;
-          }
-        } else if (match.kind === "ambiguous") {
-          this.store.updateReplyWatch(w.id, { lastActivityAt: inbound.sentAt, backoffIndex: 0 });
-          if (!ackOnly) {
-            const senderLabel = contactName(contact) ?? inbound.sender.name ?? inbound.sender.id;
-            this.wakeWithLineNote(
-              connection.agentId,
-              formatAmbiguousWatchHint(w, match.activeItems, senderLabel, inbound.text),
-            );
-          }
-        }
-      }
-    }
+    const ackOnly = applyDingRules && isAckMessage(inbound.text, dingCfg.noise.ackWords);
+    const staleBlocked =
+      applyDingRules && !owner && isStaleMessage(inbound.sentAt, Date.now(), dingCfg.noise.staleHours);
+    const offHoursBlocked =
+      applyDingRules &&
+      !owner &&
+      dingCfg.listen.workHoursOnly &&
+      !isWithinWorkHours(new Date(), dingCfg.listen.workDays, dingCfg.listen.workWindows);
     const atAllHit = applyDingRules && dingCfg.triggers.atAll && /@所有人|@all\b/i.test(inbound.text);
     const aliasHit =
       applyDingRules &&
       dingCfg.triggers.atMe &&
       dingCfg.triggers.ownerAliases.some((a) => a.trim() && inbound.text.includes(`@${a.trim()}`));
     const noiseSuppressed =
-      applyDingRules &&
-      !owner &&
-      ((dingCfg.noise.ignoreAcks && isAckMessage(inbound.text, dingCfg.noise.ackWords)) ||
-        isStaleMessage(inbound.sentAt, Date.now(), dingCfg.noise.staleHours) ||
-        (dingCfg.listen.workHoursOnly &&
-          !isWithinWorkHours(new Date(), dingCfg.listen.workDays, dingCfg.listen.workWindows)));
+      applyDingRules && !owner && ((dingCfg.noise.ignoreAcks && ackOnly) || staleBlocked || offHoursBlocked);
     // Split DM / @mention / quote-reply checks so each Ding trigger toggle works independently.
     const dmBlocked = chat.kind === "dm" && applyDingRules && !owner && !dingCfg.triggers.directMessage;
+    // Read-only peek at active reply watches before gating/deduplication (mutations happen only after
+    // insertInbound confirms this message is new and gate allows it, preventing replay corruption or silent drops).
+    const quotedIds = [inbound.replyTo, quoted?.id, quoted?.platformId];
+    const watchMatches: {
+      readonly watch: ReturnType<Store["replyWatches"]>[number];
+      readonly match: ReturnType<typeof matchReplyWatchInbound>;
+    }[] = [];
+    let matchedWatchLineTaskId: string | null = null;
+    let watchReplyTriggered = false;
+    if (!owner && !bot && applyDingRules && !inbound.earlier && !staleBlocked && !offHoursBlocked && !dmBlocked) {
+      const watches = this.store
+        .replyWatches(connection.agentId, "watching")
+        .filter((w) => w.chatId === chat.id && (!w.targetPlatformId || w.targetPlatformId === inbound.sender.id));
+      for (const w of watches) {
+        const match = matchReplyWatchInbound(w, {
+          quotedIds,
+          quotedDirection: quoted?.direction ?? null,
+          text: inbound.text,
+          ackOnly,
+          sentAt: inbound.sentAt,
+        });
+        if (match.kind === "none") continue;
+        watchMatches.push({ watch: w, match });
+        if (match.kind === "matched") {
+          if (match.item.lineTaskId && !matchedWatchLineTaskId) matchedWatchLineTaskId = match.item.lineTaskId;
+          if (!ackOnly) watchReplyTriggered = true;
+        }
+      }
+    }
     const isQuote =
       quoted?.direction === "out" ||
       (chat.kind !== "dm" && inbound.replyTo !== undefined && inbound.addressedToBot && inbound.mentioned === false);
@@ -2219,6 +2220,27 @@ export class Mingle {
       });
     }
     if (!message || inbound.earlier) return; // Delivered before, or the group's past.
+    // Commit reply-watch transitions only after deduplication confirms this message is new and gate allows it.
+    if (watchMatches.length > 0 && verdict !== "drop") {
+      for (const { watch, match } of watchMatches) {
+        if (match.kind === "matched") {
+          if (ackOnly && !match.item.ackCompletes) {
+            this.store.touchReplyWatchItem(watch.id, match.item.id, inbound.sentAt);
+          } else {
+            this.store.closeReplyWatchItem(watch.id, match.item.id, "replied", inbound.sentAt);
+          }
+        } else if (match.kind === "ambiguous") {
+          this.store.updateReplyWatch(watch.id, { lastActivityAt: inbound.sentAt, backoffIndex: 0 });
+          if (!ackOnly) {
+            const senderLabel = contactName(contact) ?? inbound.sender.name ?? inbound.sender.id;
+            this.wakeWithLineNote(
+              connection.agentId,
+              formatAmbiguousWatchHint(watch, match.activeItems, senderLabel, inbound.text),
+            );
+          }
+        }
+      }
+    }
     if (chat.kind !== "dm") this.roster(connectionId, chat.id, inbound.chat);
     if (!bot) this.learnProfile(connectionId, contact);
     if (!bot) this.botHops.person(chat.id);

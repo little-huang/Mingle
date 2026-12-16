@@ -45,11 +45,18 @@ export function matchReplyWatchInbound(
   watch: ReplyWatch,
   input: {
     readonly quotedIds: readonly (string | null | undefined)[];
+    readonly quotedDirection?: "in" | "out" | null;
     readonly text: string;
     readonly ackOnly: boolean;
+    readonly sentAt?: number;
   },
 ): ReplyWatchMatch {
-  const active = watch.items.filter((item) => item.status === "watching");
+  // Explicitly quoting another human's message is a side conversation, not a reply to our watch.
+  if (input.quotedDirection === "in") return { kind: "none" };
+
+  const active = watch.items.filter(
+    (item) => item.status === "watching" && (input.sentAt === undefined || input.sentAt >= item.createdAt),
+  );
   if (active.length === 0) return { kind: "none" };
 
   // Level 1: exact quote-reply match against sent message IDs (internal or platform ID).
@@ -163,14 +170,24 @@ export class ReplyWatchScheduler {
 
   private processWatch(watch: ReplyWatch, nowMs: number): void {
     if (this.isPaused(watch.agentId)) return;
-    const { config: dingCfg } = this.store.dingConfig(watch.agentId);
+    const { config: dingCfg, explicit: hasDingCfg } = this.store.dingConfig(watch.agentId);
     if (!dingCfg.replyWatch.enabled) {
       this.store.updateReplyWatch(watch.id, { nextCheckAt: nowMs + DISABLED_RECHECK_MS });
       return;
     }
 
-    const policy = this.store.chatOutboundPolicy(watch.chatId);
-    if (policy === "nosend" || policy === "exclude") {
+    const chat = this.store.agentChat(watch.agentId, watch.chatId);
+    const connection = chat ? this.store.connection(chat.connectionId) : undefined;
+    const isPersonal = (connection?.platform as string) === "dingtalk-personal";
+    const explicitPolicy = this.store.chatOutboundPolicy(watch.chatId);
+    const effectivePolicy =
+      explicitPolicy ??
+      (chat && (isPersonal || hasDingCfg)
+        ? chat.kind === "dm"
+          ? dingCfg.outbound.defaultNewDmMode
+          : dingCfg.outbound.defaultNewGroupMode
+        : "auto");
+    if (effectivePolicy === "nosend" || effectivePolicy === "exclude") {
       this.store.updateReplyWatch(watch.id, { status: "cancelled", lastActivityAt: nowMs });
       return;
     }

@@ -4,8 +4,10 @@ import {
   api,
   type BlockedSendContact,
   type DingRulesConfig,
+  type FollowUpUrgency,
   type OutboundDraft,
   type OutboundPolicyMode,
+  type ReplyWatch,
 } from "./api.ts";
 import { errorText, useI18n } from "./i18n.ts";
 import { PlatformIcon } from "./platforms.tsx";
@@ -24,6 +26,13 @@ import {
 } from "./ui.tsx";
 
 const INTERVAL_PRESETS = [1, 5, 15, 30, 60] as const;
+const PATROL_PRESETS = [0, 30, 60, 240] as const;
+
+function clampInt(raw: string, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || raw.trim() === "") return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
 
 type SaveState =
   | { kind: "idle" }
@@ -115,13 +124,17 @@ export function DingRulesPanel({
   const [config, setConfig] = useState<DingRulesConfig | null>(null);
   const [bannedWordsText, setBannedWordsText] = useState("");
   const [ownerAliasesText, setOwnerAliasesText] = useState("");
+  const [maxChasesText, setMaxChasesText] = useState("2");
+  const [wrapupGraceText, setWrapupGraceText] = useState("15");
   const [policies, setPolicies] = useState<Record<string, OutboundPolicyMode>>({});
   const [blocked, setBlocked] = useState<BlockedSendContact[]>([]);
   const [drafts, setDrafts] = useState<OutboundDraft[]>([]);
+  const [watches, setWatches] = useState<ReplyWatch[]>([]);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [saveState, setSaveState] = useState<SaveState>({ kind: "idle" });
   const [auxError, setAuxError] = useState<string | null>(null);
   const [busyDraft, setBusyDraft] = useState<string | null>(null);
+  const [busyWatchKeys, setBusyWatchKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const [blockName, setBlockName] = useState("");
   const [blockPlatformId, setBlockPlatformId] = useState("");
@@ -133,15 +146,23 @@ export function DingRulesPanel({
   const syncTextInputs = useCallback((cfg: DingRulesConfig) => {
     setBannedWordsText(cfg.outbound.bannedWords.join(", "));
     setOwnerAliasesText(cfg.triggers.ownerAliases.join(", "));
+    setMaxChasesText(String(cfg.replyWatch.maxChases));
+    setWrapupGraceText(String(cfg.watchdog.wrapupGraceMinutes));
   }, []);
 
-  /** Refresh live drafts, blacklist, and per-chat policies without clobbering unsaved rule edits. */
+  /** Refresh live drafts, reply watches, blacklist, and per-chat policies without clobbering unsaved rule edits. */
   const loadAux = useCallback(async () => {
     try {
-      const [safetyRes, draftRes] = await Promise.all([api.safety(agent.id), api.drafts(agent.id)]);
+      const [safetyRes, draftRes, watchRes] = await Promise.all([
+        api.safety(agent.id),
+        api.drafts(agent.id),
+        api.replyWatches(agent.id),
+      ]);
       setPolicies(safetyRes.policies);
       setBlocked(safetyRes.blocked);
       setDrafts(draftRes.drafts);
+      setWatches(watchRes.watches);
+      setAuxError(null);
       onPendingChange?.(draftRes.pending);
     } catch (e) {
       setAuxError(errorText(t, e));
@@ -191,6 +212,14 @@ export function DingRulesPanel({
         ...config,
         triggers: { ...config.triggers, ownerAliases: splitCommaList(ownerAliasesText) },
         outbound: { ...config.outbound, bannedWords: splitCommaList(bannedWordsText) },
+        replyWatch: {
+          ...config.replyWatch,
+          maxChases: clampInt(maxChasesText, config.replyWatch.maxChases, 0, 5),
+        },
+        watchdog: {
+          ...config.watchdog,
+          wrapupGraceMinutes: clampInt(wrapupGraceText, config.watchdog.wrapupGraceMinutes, 1, 120),
+        },
       };
       const res = await api.setDingConfig(agent.id, nextPayload);
       setConfig(res.config);
@@ -305,6 +334,28 @@ export function DingRulesPanel({
     }
   };
 
+  const handleCloseWatchItem = async (
+    watchId: string,
+    itemId: string | undefined,
+    status: "completed" | "cancelled",
+  ) => {
+    const busyKey = itemId ? `${watchId}:${itemId}` : watchId;
+    setBusyWatchKeys((prev) => new Set(prev).add(busyKey));
+    setAuxError(null);
+    try {
+      await api.updateReplyWatch(agent.id, watchId, { ...(itemId ? { itemId } : {}), status });
+      await loadAux();
+    } catch (e) {
+      setAuxError(errorText(t, e));
+    } finally {
+      setBusyWatchKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(busyKey);
+        return next;
+      });
+    }
+  };
+
   if (!config) {
     return saveState.kind === "error" ? (
       <div className="flex flex-col gap-3">
@@ -322,6 +373,8 @@ export function DingRulesPanel({
 
   const topError = saveState.kind === "error" ? saveState.message : auxError;
   const pendingDrafts = drafts.filter((d) => d.status === "pending");
+  const activeWatches = watches.filter((w) => w.status === "watching");
+  const archivedWatches = watches.filter((w) => w.status !== "watching");
   const knownChatIds = new Set(chats.map((c) => c.id));
   const imChats = [
     ...chats.filter((c) => c.platform !== "local"),
@@ -376,6 +429,131 @@ export function DingRulesPanel({
             })}
           </div>
         )}
+      </Section>
+
+      {/* 1b. Active Multi-Item Reply Watches */}
+      <Section title={t("rules.watchesTitle", { count: String(activeWatches.length) })}>
+        {activeWatches.length === 0 ? (
+          <p className="text-small text-ink3">{t("rules.watchesEmpty")}</p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {activeWatches.map((w) => {
+              const openItems = w.items.filter((item) => item.status === "watching");
+              const primaryLabel = w.targetName || w.targetPlatformId || w.chatName || w.chatId;
+              const secondaryLabel = w.targetName || w.targetPlatformId ? w.chatName || w.chatId : null;
+              return (
+                <div key={w.id} className="flex flex-col gap-2.5 rounded-card border border-line bg-card p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="truncate text-body font-medium text-ink">{primaryLabel}</span>
+                      {secondaryLabel ? (
+                        <span className="truncate text-caption text-ink3">{secondaryLabel}</span>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 text-caption tabular-nums text-ink3">
+                      <span>{t("rules.watchChased", { count: String(w.chaseCount), max: String(w.maxChases) })}</span>
+                      <span>{shortDateTime(w.lastActivityAt, locale)}</span>
+                    </div>
+                  </div>
+                  <div className="flex flex-col divide-y divide-line">
+                    {openItems.length > 0 ? (
+                      openItems.map((item) => {
+                        const busy = busyWatchKeys.has(`${w.id}:${item.id}`);
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-3 py-2 first:pt-0 last:pb-0"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-small text-ink" title={item.summary}>
+                                {item.summary}
+                              </div>
+                              {item.lineTaskId ? (
+                                <div className="text-caption tabular-nums text-ink3">
+                                  {t("rules.watchLineTag", { id: item.lineTaskId })}
+                                </div>
+                              ) : null}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <Button
+                                small
+                                disabled={busy}
+                                onClick={() => void handleCloseWatchItem(w.id, item.id, "completed")}
+                              >
+                                {t("rules.watchCompleteItem")}
+                              </Button>
+                              <Button
+                                small
+                                variant="danger"
+                                disabled={busy}
+                                onClick={() => void handleCloseWatchItem(w.id, item.id, "cancelled")}
+                              >
+                                {t("rules.watchCancelItem")}
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="flex items-center justify-between gap-3 py-1">
+                        <div className="min-w-0 flex-1 truncate text-small text-ink" title={w.summary}>
+                          {w.summary}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            small
+                            disabled={busyWatchKeys.has(w.id)}
+                            onClick={() => void handleCloseWatchItem(w.id, undefined, "completed")}
+                          >
+                            {t("rules.watchCompleteItem")}
+                          </Button>
+                          <Button
+                            small
+                            variant="danger"
+                            disabled={busyWatchKeys.has(w.id)}
+                            onClick={() => void handleCloseWatchItem(w.id, undefined, "cancelled")}
+                          >
+                            {t("rules.watchCancelItem")}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {archivedWatches.length > 0 ? (
+          <details className="mt-2.5 text-caption text-ink3">
+            <summary className="cursor-pointer select-none hover:text-ink2">
+              {t("rules.watchesArchived", { count: String(archivedWatches.length) })}
+            </summary>
+            <div className="mt-2 flex flex-col gap-1.5">
+              {archivedWatches.slice(0, 10).map((w) => {
+                const statusLabel =
+                  w.status === "replied"
+                    ? t("rules.watchStatus.replied")
+                    : w.status === "completed"
+                      ? t("rules.watchStatus.completed")
+                      : w.status === "cancelled"
+                        ? t("rules.watchStatus.cancelled")
+                        : t("rules.watchStatus.chased_max");
+                const fullText = `${w.targetName || w.chatName || w.chatId} · ${w.summary}`;
+                return (
+                  <div key={w.id} className="flex items-center justify-between gap-2 text-caption text-ink3">
+                    <span className="min-w-0 truncate" title={fullText}>
+                      {fullText}
+                    </span>
+                    <span className="shrink-0 tabular-nums">
+                      {statusLabel} · {shortDateTime(w.updatedAt, locale)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        ) : null}
       </Section>
 
       {/* 2. Listen Mode & Cadence */}
@@ -628,6 +806,128 @@ export function DingRulesPanel({
             />
           </Field>
         </div>
+      </Section>
+
+      {/* 4b. Reply Watch, Watchdog & Read-Only Patrol */}
+      <Section title={t("rules.automationTitle")}>
+        <Group>
+          <CheckRow
+            title={t("rules.replyWatchEnabled")}
+            checked={config.replyWatch.enabled}
+            onChange={(checked) => patchConfig((c) => ({ ...c, replyWatch: { ...c.replyWatch, enabled: checked } }))}
+          />
+          <RuleRow title={t("rules.replyWatchUrgency")}>
+            <Select
+              value={config.replyWatch.defaultUrgency}
+              onChange={(e) =>
+                patchConfig((c) => ({
+                  ...c,
+                  replyWatch: { ...c.replyWatch, defaultUrgency: e.target.value as FollowUpUrgency },
+                }))
+              }
+            >
+              <option value="off">{t("rules.urgencyOff")}</option>
+              <option value="urgent">{t("rules.urgencyUrgent")}</option>
+              <option value="normal">{t("rules.urgencyNormal")}</option>
+              <option value="low">{t("rules.urgencyLow")}</option>
+            </Select>
+          </RuleRow>
+          <RuleRow title={t("rules.replyWatchMaxChases")}>
+            <Input
+              type="number"
+              min={0}
+              max={5}
+              aria-label={t("rules.replyWatchMaxChases")}
+              className="!w-20 tabular-nums"
+              value={maxChasesText}
+              onChange={(e) => {
+                setMaxChasesText(e.target.value);
+                setSaveState({ kind: "dirty" });
+              }}
+              onBlur={() => {
+                const clamped = clampInt(maxChasesText, config.replyWatch.maxChases, 0, 5);
+                setMaxChasesText(String(clamped));
+                patchConfig((c) => ({ ...c, replyWatch: { ...c.replyWatch, maxChases: clamped } }));
+              }}
+            />
+          </RuleRow>
+          <CheckRow
+            title={t("rules.replyWatchAckCompletes")}
+            checked={config.replyWatch.defaultAckCompletes}
+            onChange={(checked) =>
+              patchConfig((c) => ({ ...c, replyWatch: { ...c.replyWatch, defaultAckCompletes: checked } }))
+            }
+          />
+          <CheckRow
+            title={t("rules.watchdogEnabled")}
+            checked={config.watchdog.enabled}
+            onChange={(checked) => patchConfig((c) => ({ ...c, watchdog: { ...c.watchdog, enabled: checked } }))}
+          />
+          <RuleRow title={t("rules.watchdogGrace")}>
+            <div className="flex items-center gap-1.5">
+              <Input
+                type="number"
+                min={1}
+                max={120}
+                aria-label={t("rules.watchdogGrace")}
+                className="!w-20 tabular-nums"
+                value={wrapupGraceText}
+                onChange={(e) => {
+                  setWrapupGraceText(e.target.value);
+                  setSaveState({ kind: "dirty" });
+                }}
+                onBlur={() => {
+                  const clamped = clampInt(wrapupGraceText, config.watchdog.wrapupGraceMinutes, 1, 120);
+                  setWrapupGraceText(String(clamped));
+                  patchConfig((c) => ({ ...c, watchdog: { ...c.watchdog, wrapupGraceMinutes: clamped } }));
+                }}
+              />
+              <span className="text-caption text-ink3">{t("rules.intervalUnit")}</span>
+            </div>
+          </RuleRow>
+          <RuleRow title={t("rules.patrolMinutes")}>
+            <Select
+              value={String(config.extraSources.minutesIntervalMinutes)}
+              onChange={(e) =>
+                patchConfig((c) => ({
+                  ...c,
+                  extraSources: { ...c.extraSources, minutesIntervalMinutes: Number(e.target.value) },
+                }))
+              }
+            >
+              <option value="0">{t("rules.patrolOff")}</option>
+              <option value="30">{t("rules.patrol30m")}</option>
+              <option value="60">{t("rules.patrol1h")}</option>
+              <option value="240">{t("rules.patrol4h")}</option>
+              {!(PATROL_PRESETS as readonly number[]).includes(config.extraSources.minutesIntervalMinutes) ? (
+                <option value={String(config.extraSources.minutesIntervalMinutes)}>
+                  {t("rules.patrolCustom", { min: String(config.extraSources.minutesIntervalMinutes) })}
+                </option>
+              ) : null}
+            </Select>
+          </RuleRow>
+          <RuleRow title={t("rules.patrolTodo")}>
+            <Select
+              value={String(config.extraSources.todoIntervalMinutes)}
+              onChange={(e) =>
+                patchConfig((c) => ({
+                  ...c,
+                  extraSources: { ...c.extraSources, todoIntervalMinutes: Number(e.target.value) },
+                }))
+              }
+            >
+              <option value="0">{t("rules.patrolOff")}</option>
+              <option value="30">{t("rules.patrol30m")}</option>
+              <option value="60">{t("rules.patrol1h")}</option>
+              <option value="240">{t("rules.patrol4h")}</option>
+              {!(PATROL_PRESETS as readonly number[]).includes(config.extraSources.todoIntervalMinutes) ? (
+                <option value={String(config.extraSources.todoIntervalMinutes)}>
+                  {t("rules.patrolCustom", { min: String(config.extraSources.todoIntervalMinutes) })}
+                </option>
+              ) : null}
+            </Select>
+          </RuleRow>
+        </Group>
 
         <div className="mt-3 flex flex-wrap items-center gap-2.5">
           <Button variant="primary" disabled={saveState.kind === "saving"} onClick={() => void saveConfig()}>

@@ -451,6 +451,7 @@ function SetupFlow({ agent, info, onDone }: { agent: AgentView; info: PlatformIn
 
   const act = async (action: string) => {
     setActing(action);
+    setError(null);
     try {
       setSetup(await api.setupAction(platform, action, agent.remote?.id));
     } catch (e) {
@@ -517,7 +518,6 @@ function SetupFlow({ agent, info, onDone }: { agent: AgentView; info: PlatformIn
             title={t(`${platform}.form` as MessageKey)}
           >
             <p className="text-small text-ink2">{t(`${platform}.connectHint` as MessageKey, { name: agent.name })}</p>
-            {error ? <Problem title={t("connect.failed")}>{error}</Problem> : null}
             <Button variant="primary" className="self-start" disabled={busy || connected} onClick={connect}>
               {busy ? (
                 <>
@@ -530,6 +530,7 @@ function SetupFlow({ agent, info, onDone }: { agent: AgentView; info: PlatformIn
           </Step>
         </Steps>
       )}
+      {error && !connected ? <Problem title={t("connect.failed")}>{error}</Problem> : null}
       {!connected && setup !== null && !ready ? <p className="text-caption text-ink3">{t("setup.live")}</p> : null}
       {connected ? (
         <p className="rise text-headline font-medium text-green">

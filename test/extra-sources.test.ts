@@ -131,4 +131,47 @@ describe("DingExtraSources read-only patrol", () => {
     await patrol.tick();
     expect(calls).toHaveLength(0);
   });
+
+  it("fails closed on malformed or ok=false payloads without poisoning baseline dedup", async () => {
+    let clock = new Date(2026, 11, 16, 10, 0, 0).getTime();
+    const store = new Store(":memory:", () => clock);
+    const agent = store.createAgent({ name: "小满", slug: "xiaoman", harness: "codex" });
+    store.createConnection({ agentId: agent.id, platform: "dingtalk-personal", secretRef: "dws:default" });
+    store.setDingConfig(agent.id, {
+      extraSources: { minutesIntervalMinutes: 0, todoIntervalMinutes: 30 },
+    });
+
+    let healthy = false;
+    const calls: string[][] = [];
+    const woken: string[] = [];
+    const patrol = new DingExtraSources({
+      store,
+      isPaused: () => false,
+      wakeAgent: (_id, body) => woken.push(body),
+      dws: fakeRunner({
+        minutes: () => ({ ok: true, data: { minutes: [] } }),
+        todos: () =>
+          healthy
+            ? {
+                ok: true,
+                data: { todos: [{ taskId: "todo-old-1", subject: "历史待办", dueTime: null, priority: 20 }] },
+              }
+            : { ok: false, error: "token_expired" },
+        calls,
+      }),
+      now: () => clock,
+    });
+
+    // First run returns ok=false -> must NOT write baseline sentinel.
+    await patrol.tick();
+    expect(woken).toHaveLength(0);
+    expect(store.patrolSeenIds(agent.id, "todo").size).toBe(0);
+
+    // Next healthy run establishes clean baseline silently -> historical todo is NOT reported as new!
+    clock += 35 * 60_000;
+    healthy = true;
+    await patrol.tick();
+    expect(woken).toHaveLength(0);
+    expect(store.patrolSeenIds(agent.id, "todo").has("todo-old-1")).toBe(true);
+  });
 });

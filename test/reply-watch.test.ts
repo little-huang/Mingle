@@ -331,4 +331,51 @@ describe("multi-task-line reply watches", () => {
     expect(prompts.some((p) => p.includes("按钮位置偏右了 2px"))).toBe(true);
     expect(mingle.store.replyWatch(watch.id)?.status).toBe("replied");
   });
+
+  it("does not spawn a phantom second item when main session sends a follow-up chase", async () => {
+    const clock = new Date(2026, 11, 16, 10, 0, 0).getTime();
+    const { store, agent, conn, chat } = setupStore(() => clock);
+    const channel = fakeChannel();
+    const outbox = new Outbox(store, (id) => (id === conn.id ? channel : undefined));
+
+    // Line sends initial message -> 1 item
+    await outbox.send(agent.id, {
+      chatId: chat.id,
+      text: "@羊羽 导航胶囊改动好了，请确认",
+      lineTaskId: "t-nav",
+    });
+    // Main session sends a gentle chase (no lineTaskId, different text) -> merges into existing item!
+    await outbox.send(agent.id, {
+      chatId: chat.id,
+      text: "@羊羽 辛苦抽空看下上面那条导航胶囊样式",
+    });
+
+    const watches = store.replyWatches(agent.id, "watching");
+    expect(watches).toHaveLength(1);
+    expect(watches[0]?.items).toHaveLength(1);
+    expect(watches[0]?.items[0]?.lineTaskId).toBe("t-nav");
+    expect(watches[0]?.items[0]?.sentMessageIds).toContain("plat-msg-1");
+    expect(watches[0]?.items[0]?.sentMessageIds).toContain("plat-msg-2");
+
+    // And a side-reply quoting another human (quotedDirection === "in") or an older message does not close it
+    const watch = watches[0];
+    if (!watch) throw new Error("expected watch");
+    expect(
+      matchReplyWatchInbound(watch, {
+        quotedIds: ["some-human-msg"],
+        quotedDirection: "in",
+        text: "同意楼上",
+        ackOnly: false,
+        sentAt: clock + 5000,
+      }).kind,
+    ).toBe("none");
+    expect(
+      matchReplyWatchInbound(watch, {
+        quotedIds: [],
+        text: "旧消息回放",
+        ackOnly: false,
+        sentAt: clock - 60_000,
+      }).kind,
+    ).toBe("none");
+  });
 });

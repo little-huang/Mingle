@@ -508,19 +508,37 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
 
     async listChildPids(pid: number): Promise<readonly number[]> {
       if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return [];
-      return await new Promise<readonly number[]>((resolve) => {
-        execFile("/usr/bin/pgrep", ["-P", String(pid)], { timeout: 5_000 }, (error, stdout) => {
-          if (error) {
-            resolve([]);
-            return;
-          }
-          const pids = String(stdout ?? "")
-            .split(/\s+/)
-            .map((tok) => Number(tok))
-            .filter((n) => Number.isInteger(n) && n > 0);
-          resolve(pids);
+      const pgrepCmd = existsSync("/usr/bin/pgrep") ? "/usr/bin/pgrep" : "pgrep";
+      const directChildren = (parent: number): Promise<number[]> =>
+        new Promise((resolve) => {
+          execFile(pgrepCmd, ["-P", String(parent)], { timeout: 5_000 }, (error, stdout) => {
+            if (error) {
+              resolve([]);
+              return;
+            }
+            const pids = String(stdout ?? "")
+              .split(/\s+/)
+              .map((tok) => Number(tok))
+              .filter((n) => Number.isInteger(n) && n > 0);
+            resolve(pids);
+          });
         });
-      });
+      // Walk up to 4 levels deep so version-manager shims (dws -> node -> vendor/dws) are covered.
+      const seen = new Set<number>();
+      let frontier = [pid];
+      for (let depth = 0; depth < 4 && frontier.length > 0; depth++) {
+        const next: number[] = [];
+        for (const p of frontier) {
+          for (const child of await directChildren(p)) {
+            if (child !== pid && !seen.has(child)) {
+              seen.add(child);
+              next.push(child);
+            }
+          }
+        }
+        frontier = next;
+      }
+      return [...seen];
     },
   };
 }

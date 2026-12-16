@@ -2398,23 +2398,41 @@ export class Store {
     if (existing) {
       const cur = toReplyWatch(existing);
       const items = [...cur.items];
-      const matchIdx = items.findIndex(
-        (item) =>
-          item.status === "watching" &&
-          ((lineTaskId !== null && item.lineTaskId === lineTaskId) ||
-            (lineTaskId === null && item.lineTaskId === null && item.summary === cleanSummary)),
-      );
+      // Match by exact lineTaskId when present. When lineTaskId is null (e.g. a main-session chase
+      // or follow-up message in the same thread), merge sentMessageIds into an existing watching item
+      // instead of creating a phantom duplicate that would break Level 2 single-item matching.
+      let matchIdx = -1;
+      if (lineTaskId !== null) {
+        matchIdx = items.findIndex((item) => item.status === "watching" && item.lineTaskId === lineTaskId);
+      } else {
+        matchIdx = items.findIndex((item) => item.status === "watching" && item.lineTaskId === null);
+        if (matchIdx < 0) {
+          // Follow-up from main session for an active line-backed watch: attach sentMessageIds to the
+          // most recently active watching item without spawning a second item.
+          let latestAt = -1;
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i] as ReplyWatchItem;
+            if (it.status === "watching" && it.lastActivityAt >= latestAt) {
+              latestAt = it.lastActivityAt;
+              matchIdx = i;
+            }
+          }
+        }
+      }
+      let addedNewItem = false;
       if (matchIdx >= 0) {
         const prev = items[matchIdx] as ReplyWatchItem;
         items[matchIdx] = {
           ...prev,
-          summary: cleanSummary || prev.summary,
+          // Preserve an existing line item's original summary when a main-session follow-up attaches to it.
+          summary: lineTaskId === null && prev.lineTaskId !== null ? prev.summary : cleanSummary || prev.summary,
           sentMessageIds: dedupeIds([...prev.sentMessageIds, ...sentIds]),
           urgency: stricterUrgency(prev.urgency, input.urgency),
           ackCompletes: prev.ackCompletes && input.ackCompletes,
           lastActivityAt: now,
         };
       } else {
+        addedNewItem = true;
         items.push({
           id: shortId("wi"),
           lineTaskId,
@@ -2440,6 +2458,7 @@ export class Store {
              urgency = ?,
              ack_completes = ?,
              items_json = ?,
+             chase_count = CASE WHEN ? = 1 THEN 0 ELSE chase_count END,
              last_activity_at = ?,
              next_check_at = ?,
              backoff_index = 0,
@@ -2452,6 +2471,7 @@ export class Store {
         agg.urgency,
         agg.ackCompletes ? 1 : 0,
         JSON.stringify(items),
+        addedNewItem ? 1 : 0,
         now,
         input.nextCheckAt,
         now,
@@ -2589,14 +2609,19 @@ export class Store {
     const now = this.now();
     const nextStatus = patch.status ?? cur.status;
     const nextUrgency = patch.urgency ?? cur.urgency;
-    const items =
-      patch.status && patch.status !== "watching"
-        ? cur.items.map((item) =>
-            item.status === "watching"
-              ? { ...item, status: nextStatus, lastActivityAt: patch.lastActivityAt ?? item.lastActivityAt }
-              : item,
-          )
-        : cur.items;
+    const items = cur.items.map((item) => {
+      if (item.status !== "watching") return item;
+      const updatedStatus = patch.status && patch.status !== "watching" ? nextStatus : item.status;
+      const updatedUrgency = patch.urgency !== undefined ? nextUrgency : item.urgency;
+      const updatedActivity =
+        patch.status && patch.status !== "watching"
+          ? (patch.lastActivityAt ?? item.lastActivityAt)
+          : item.lastActivityAt;
+      if (updatedStatus === item.status && updatedUrgency === item.urgency && updatedActivity === item.lastActivityAt) {
+        return item;
+      }
+      return { ...item, status: updatedStatus, urgency: updatedUrgency, lastActivityAt: updatedActivity };
+    });
     this.stmt(
       `UPDATE reply_watches
        SET status = ?, chase_count = ?, last_activity_at = ?, next_check_at = ?, backoff_index = ?, urgency = ?, items_json = ?, updated_at = ?
@@ -2632,6 +2657,22 @@ export class Store {
     for (const id of itemIds) {
       if (id) stmt.run(agentId, source, id, now);
     }
+  }
+
+  hasWatchdogNudge(agentId: string, nudgeKey: string): boolean {
+    const row = this.stmt("SELECT 1 FROM ding_watchdog_nudges WHERE agent_id = ? AND nudge_key = ?").get(
+      agentId,
+      nudgeKey,
+    );
+    return row !== undefined;
+  }
+
+  markWatchdogNudge(agentId: string, nudgeKey: string): void {
+    this.stmt("INSERT OR IGNORE INTO ding_watchdog_nudges (agent_id, nudge_key, nudged_at) VALUES (?, ?, ?)").run(
+      agentId,
+      nudgeKey,
+      this.now(),
+    );
   }
 }
 
