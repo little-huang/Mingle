@@ -258,8 +258,8 @@ export interface InboundMessage {
   readonly earlier?: true;
   /**
    * A new version of a message delivered before: its sender edited it, as bots do when they stream
-   * a reply into a placeholder. The core replaces the text it kept and wakes no one; an edit of a
-   * message it never saw is dropped.
+   * a reply into a placeholder. The core updates the text and considers a bot's first explicit
+   * group mention for delivery. An edit of a message it never saw is dropped.
    */
   readonly edited?: true;
 }
@@ -367,6 +367,8 @@ export interface LiveReply {
   update(markdown: string): Promise<void>;
   /** Replace the content with the final answer and close the reply. `mentions` as in `OutboundMessage`. */
   finish(markdown: string, mentions?: readonly Mention[]): Promise<SendResult>;
+  /** Remove the temporary progress reply cleanly when the answer already landed as its own message. */
+  cancel?(): Promise<void>;
 }
 
 /** One adapter instance per platform. Stateless across bots. */

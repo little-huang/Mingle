@@ -1,18 +1,18 @@
 -- Mingle Ding configurable listening rules, outbound safety policies, draft approval queue, and reply watches.
 
-CREATE TABLE agent_ding_config (
+CREATE TABLE IF NOT EXISTS agent_ding_config (
   agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
   config_json TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE chat_outbound_policy (
+CREATE TABLE IF NOT EXISTS chat_outbound_policy (
   chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
   mode TEXT NOT NULL CHECK (mode IN ('auto', 'draft', 'nosend', 'exclude')),
   updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE blocked_send_contacts (
+CREATE TABLE IF NOT EXISTS blocked_send_contacts (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   platform_id TEXT,
@@ -22,9 +22,9 @@ CREATE TABLE blocked_send_contacts (
   created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX idx_blocked_send_agent ON blocked_send_contacts(agent_id);
+CREATE INDEX IF NOT EXISTS idx_blocked_send_agent ON blocked_send_contacts(agent_id);
 
-CREATE TABLE outbound_drafts (
+CREATE TABLE IF NOT EXISTS outbound_drafts (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -40,9 +40,9 @@ CREATE TABLE outbound_drafts (
   resolved_at INTEGER
 ) STRICT;
 
-CREATE INDEX idx_outbound_drafts_agent_status ON outbound_drafts(agent_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_outbound_drafts_agent_status ON outbound_drafts(agent_id, status, created_at);
 
-CREATE TABLE reply_watches (
+CREATE TABLE IF NOT EXISTS reply_watches (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -62,4 +62,4 @@ CREATE TABLE reply_watches (
   updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX idx_reply_watches_agent_status ON reply_watches(agent_id, status, next_check_at);
+CREATE INDEX IF NOT EXISTS idx_reply_watches_agent_status ON reply_watches(agent_id, status, next_check_at);

@@ -250,7 +250,7 @@ export class Outbox {
    * Whether Mingle may immediately emit live cards, reactions, or status notes into this chat
    * (false for nosend, exclude, draft chats, or chats matching a blacklisted member).
    */
-  async canEmitLive(agentId: string, chatId: string): Promise<boolean> {
+  canEmitLive(agentId: string, chatId: string): boolean | Promise<boolean> {
     const chat = this.store.agentChat(agentId, chatId);
     if (!chat) return false;
     const connection = this.store.connection(chat.connectionId);
@@ -258,14 +258,25 @@ export class Outbox {
     if (connection.platform === "local") return true;
     const live = this.live(chat.connectionId);
     if (!live) return false;
+    const { config, explicit } = this.store.dingConfig(agentId);
+    const explicitPolicy = this.store.chatOutboundPolicy(chat.id);
+    const isPersonal = (connection.platform as string) === "dingtalk-personal";
+    const effectivePolicy: OutboundPolicyMode =
+      explicitPolicy ??
+      (isPersonal || explicit
+        ? chat.kind === "dm"
+          ? config.outbound.defaultNewDmMode
+          : config.outbound.defaultNewGroupMode
+        : "auto");
+    if (effectivePolicy !== "auto") return false;
+    if (this.store.blockedSendContacts(agentId).length === 0) return true;
     const ref: ChatRef = { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) };
-    const decision = await this.evaluateChatOutbound(agentId, chat, connection.platform, live, ref, {
+    return this.evaluateChatOutbound(agentId, chat, connection.platform, live, ref, {
       text: "",
       unmatchedMentions: [],
       bypassDraft: false,
       isNotice: false,
-    });
-    return decision.kind === "allow";
+    }).then((decision) => decision.kind === "allow");
   }
 
   /** Approve a pending outbound draft (with optional edited text), still enforcing all hard safety blocks. */

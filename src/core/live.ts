@@ -278,12 +278,12 @@ export class LiveReplies {
   private readonly notedAt = new Map<string, number>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
-  private readonly canEmit: (agentId: string, chatId: string) => Promise<boolean>;
+  private readonly canEmit: (agentId: string, chatId: string) => boolean | Promise<boolean>;
 
   constructor(
     log: (line: string) => void = () => {},
     now: () => number = Date.now,
-    canEmit: (agentId: string, chatId: string) => Promise<boolean> = async () => true,
+    canEmit: (agentId: string, chatId: string) => boolean | Promise<boolean> = () => true,
   ) {
     this.log = log;
     this.now = now;
@@ -322,28 +322,35 @@ export class LiveReplies {
       inFlight: undefined,
       closed: false,
     };
-    const gate = input.chatId ? this.canEmit(input.agentId, input.chatId).catch(() => false) : Promise.resolve(true);
-    entry.live = gate.then(async (allowed) => {
-      if (!allowed || entry.closed) return undefined;
+    const begin = () => {
+      if (entry.closed) return Promise.resolve(undefined);
       void connection.react(chat, input.platformMessageId, "processing").catch(() => {});
-      if (!connection.startLive) return undefined;
-      const started = await connection
+      if (!connection.startLive) return Promise.resolve(undefined);
+      const started = connection
         .startLive(chat, {
           replyTo: input.platformMessageId,
-          ...(chat.kind !== "dm" ? { mention: input.senderId } : {}),
+          ...(chat.kind !== "dm" && input.senderId ? { mention: input.senderId } : {}),
           initial: this.render(entry),
         })
         .catch((error) => {
           this.log(`live reply could not start: ${(error as Error).message}`);
           return undefined;
         });
-      if (started && !entry.closed) {
-        // Keep the elapsed time moving even while nothing else happens.
-        entry.tick = setInterval(() => this.schedule(entry), TICK_MS);
-        entry.tick.unref?.();
-      }
+      // Keep the elapsed time moving even while nothing else happens.
+      entry.tick = setInterval(() => this.schedule(entry), TICK_MS);
+      entry.tick.unref?.();
       return started;
-    });
+    };
+    const gate = input.chatId ? this.canEmit(input.agentId, input.chatId) : true;
+    if (gate === false) {
+      this.entries.set(input.messageId, entry);
+      return;
+    }
+    if (gate === true) {
+      entry.live = begin();
+    } else {
+      entry.live = gate.catch(() => false).then((allowed) => (allowed && !entry.closed ? begin() : undefined));
+    }
     this.entries.set(input.messageId, entry);
   }
 
@@ -416,6 +423,10 @@ export class LiveReplies {
     void Promise.resolve(entry.inFlight)
       .then(() => entry.live)
       .then(async (live) => {
+        if (outcome === "answered" && live?.cancel) {
+          await live.cancel().catch(() => {});
+          return;
+        }
         const result = live ? await live.finish(`*${note}*`).catch(() => undefined) : undefined;
         // No live reply, or it could not be finished (QQ's stream window, a refused frame):
         // a failure still reaches the person, as its own message.
@@ -428,7 +439,7 @@ export class LiveReplies {
 
   private async sendNote(entry: Entry, note: string): Promise<void> {
     if (entry.chatId) {
-      const allowed = await this.canEmit(entry.agentId, entry.chatId).catch(() => false);
+      const allowed = await Promise.resolve(this.canEmit(entry.agentId, entry.chatId)).catch(() => false);
       if (!allowed) return;
     }
     const key = `${entry.agentId}\u0000${entry.chat.platformId}`;

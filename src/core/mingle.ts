@@ -1963,18 +1963,19 @@ export class Mingle {
   }
 
   /**
-   * A message received before, edited by its sender: another bot streaming its answer into a
-   * "Thinking…" placeholder ends with the answer only as an edit. The kept text follows it, so
-   * reading the chat shows what was finally said; an edit wakes no one.
+   * Keep the latest text. Only a bot's first explicit mention in a group edit can make an
+   * existing background message eligible for the normal trigger, gate and delivery path.
    */
-  private receiveEdit(connectionId: string, inbound: InboundMessage): void {
+  private receiveEdit(connectionId: string, inbound: InboundMessage): Message | undefined {
     const chat = this.store.chatByPlatformId(connectionId, inbound.chat.platformId);
     const parent = inbound.chat.parent && this.store.chatByPlatformId(connectionId, inbound.chat.parent.platformId);
     const original =
       (chat && this.store.messageByPlatformId(chat.id, inbound.platformId)) ??
       (parent ? this.store.messageByPlatformId(parent.id, inbound.platformId) : undefined);
-    if (!original || original.direction !== "in" || original.senderId !== inbound.sender.id) return;
+    if (original?.direction !== "in" || original.senderId !== inbound.sender.id) return;
     if (original.body !== inbound.text) this.store.editInbound(original.id, inbound.text);
+    if (original.awaitingMention && inbound.mentioned && !inbound.earlier && inbound.chat.kind !== "dm")
+      return original;
   }
 
   /** Save Mingle Ding rules for an agent and push live listen-cadence changes to active adapters. */
@@ -2010,10 +2011,8 @@ export class Mingle {
   receive(connectionId: string, inbound: InboundMessage): void {
     const connection = this.store.connection(connectionId);
     if (!connection) return;
-    if (inbound.edited) {
-      this.receiveEdit(connectionId, inbound);
-      return;
-    }
+    const edit = inbound.edited ? this.receiveEdit(connectionId, inbound) : undefined;
+    if (inbound.edited && !edit) return;
     // A bot by the platform's word, or one of this computer's agents (a GitHub agent is a plain user account).
     const knownBot = inbound.sender.isBot || this.isLocalBot(connection.platform, inbound.sender.id);
     const parent = inbound.chat.parent
@@ -2043,6 +2042,7 @@ export class Mingle {
     if (knownBot && !owner && !contact.isBot) contact = this.store.setContactBot(contact.id, true) ?? contact;
     // The owner is a person, whatever was marked.
     const bot = !owner && contact.isBot;
+    if (edit && !bot) return;
     const { config: dingCfg, explicit: hasDingCfg } = this.store.dingConfig(connection.agentId);
     const applyDingRules = hasDingCfg || (connection.platform as string) === "dingtalk-personal";
     // Advance any active reply watch in this chat when another human replies.
@@ -2061,10 +2061,12 @@ export class Mingle {
     }
     // A reply in a thread to a message in the chat it hangs off (a Feishu thread under the group's
     // message, docs/spec.md 4.13): the message it quotes is in the parent chat.
-    const quoted = inbound.replyTo
-      ? (this.store.messageByPlatformId(chat.id, inbound.replyTo) ??
-        (parent ? this.store.messageByPlatformId(parent.id, inbound.replyTo) : undefined))
-      : undefined;
+    const quoted = edit?.replyTo
+      ? this.store.message(edit.replyTo)
+      : inbound.replyTo
+        ? (this.store.messageByPlatformId(chat.id, inbound.replyTo) ??
+          (parent ? this.store.messageByPlatformId(parent.id, inbound.replyTo) : undefined))
+        : undefined;
     const replyTo = quoted?.id ?? null;
     const atAllHit = applyDingRules && dingCfg.triggers.atAll && /@所有人|@all\b/i.test(inbound.text);
     const aliasHit =
@@ -2120,24 +2122,37 @@ export class Mingle {
           group: group?.access ?? null,
         })
       : "deliver";
-    const message = this.store.insertInbound({
-      chatId: chat.id,
-      platformId: inbound.platformId,
-      senderId: inbound.sender.id,
-      senderName: inbound.sender.name,
-      body: inbound.text,
-      attachments: inbound.attachments.map((a) => ({
-        ref: a.id,
-        name: a.name,
-        ...(a.size !== undefined ? { size: a.size } : {}),
-        ...(a.mime ? { mime: a.mime } : {}),
-      })),
-      replyTo,
-      // A refused person or group is kept on record, like background: it never wakes the agent.
-      triggers: triggers && verdict !== "drop",
-      held: verdict === "ask",
-      createdAt: inbound.sentAt,
-    });
+    const accepted = triggers && verdict !== "drop";
+    let message: Message | undefined;
+    if (edit) {
+      const moved = this.store.moveInbound([edit.id], {
+        kind: "bot_mention",
+        chatId: chat.id,
+        state: !accepted ? "ignored" : verdict === "ask" ? "held" : "received",
+      });
+      if (!moved.length) return;
+      message = this.store.message(edit.id);
+    } else {
+      message = this.store.insertInbound({
+        chatId: chat.id,
+        platformId: inbound.platformId,
+        senderId: inbound.sender.id,
+        senderName: inbound.sender.name,
+        body: inbound.text,
+        attachments: inbound.attachments.map((a) => ({
+          ref: a.id,
+          name: a.name,
+          ...(a.size !== undefined ? { size: a.size } : {}),
+          ...(a.mime ? { mime: a.mime } : {}),
+        })),
+        replyTo,
+        // A refused person or group is kept on record, like background: it never wakes the agent.
+        triggers: accepted,
+        awaitingMention: bot && chat.kind !== "dm" && !inbound.earlier && decision === "background",
+        held: verdict === "ask",
+        createdAt: inbound.sentAt,
+      });
+    }
     if (!message || inbound.earlier) return; // Delivered before, or the group's past.
     if (chat.kind !== "dm") this.roster(connectionId, chat.id, inbound.chat);
     if (!bot) this.learnProfile(connectionId, contact);
@@ -2209,6 +2224,8 @@ export class Mingle {
       this.runtimes.get(connection.agentId)?.enqueueText(formatUnmuted(place.id));
       this.log(`${connection.agentId}: ${place.id} hears everything again, someone addressed the agent there`);
     }
+    // Auto-mention only human askers. Naming a bot in a live reply would hand the turn right back.
+    const senderId = bot ? "" : inbound.sender.id;
     // A follow-up about work a line is doing goes straight to that line (docs/spec.md 4.13).
     const line = this.lineFor(connection.agentId, chat, quoted);
     if (line) {
@@ -2221,7 +2238,7 @@ export class Mingle {
           platform: connection.platform,
           chat: inbound.chat,
           platformMessageId: inbound.platformId,
-          senderId: inbound.sender.id,
+          senderId,
           connection: live,
         });
       }
@@ -2238,7 +2255,7 @@ export class Mingle {
         platform: connection.platform,
         chat: inbound.chat,
         platformMessageId: inbound.platformId,
-        senderId: inbound.sender.id,
+        senderId,
         connection: live,
       });
     }
@@ -2840,6 +2857,7 @@ export class Mingle {
     const chat = this.store.chat(message.chatId);
     const connection = chat && this.store.connection(chat.connectionId);
     if (!chat || !connection || !message.platformId) return;
+    const bot = message.senderId && this.store.contactByPlatformId(connection.id, message.senderId)?.isBot;
     this.replies.open({
       messageId: message.id,
       agentId,
@@ -2847,7 +2865,7 @@ export class Mingle {
       platform: connection.platform,
       chat: { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) },
       platformMessageId: message.platformId,
-      senderId: message.senderId ?? "",
+      senderId: bot ? "" : (message.senderId ?? ""),
       connection: live,
     });
   }
