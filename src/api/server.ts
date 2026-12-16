@@ -1835,6 +1835,7 @@ export function createApi(mingle: Mingle): Hono<Env> {
     const watch = store.replyWatch(c.req.param("watchId"));
     if (!watch || watch.agentId !== agent.id) throw notFound("reply_watch", c.req.param("watchId"));
     const body = objectBody(await c.req.json<unknown>().catch(() => ({})));
+    const itemId = typeof body.itemId === "string" && body.itemId.trim() ? body.itemId.trim() : undefined;
     const status =
       body.status === "watching" ||
       body.status === "replied" ||
@@ -1843,6 +1844,9 @@ export function createApi(mingle: Mingle): Hono<Env> {
       body.status === "cancelled"
         ? body.status
         : undefined;
+    if (itemId && (status === "replied" || status === "completed" || status === "cancelled")) {
+      return c.json({ watch: store.closeReplyWatchItem(watch.id, itemId, status) });
+    }
     const urgency =
       body.urgency === "off" || body.urgency === "urgent" || body.urgency === "normal" || body.urgency === "low"
         ? body.urgency

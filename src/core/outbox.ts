@@ -2,7 +2,15 @@ import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { ChannelConnection, ChatRef, Degradation, Sender, SendResult } from "../channels/channel.ts";
 import { codeRanges, type Mention, mentionSpots } from "../channels/mention.ts";
-import type { Contact, Message, OutboundDraft, Store } from "../store/store.ts";
+import {
+  type Chat,
+  type Connection,
+  type Contact,
+  contactName,
+  type Message,
+  type OutboundDraft,
+  type Store,
+} from "../store/store.ts";
 import type { OutboundPolicyMode } from "./ding-rules.ts";
 import { MingleError, notFound } from "./errors.ts";
 import type { LiveReplies } from "./live.ts";
@@ -237,8 +245,75 @@ export class Outbox {
       store.setOutboundResult(record.id, "failed", null);
       throw new MingleError(`send_${result.code}`, `${failureNext(result.code, "message")}${why}`, 502);
     }
-    if (!request.notice) this.markAnswered(agentId, chat.id, quoted, found.mentions);
+    if (!request.notice) {
+      this.markAnswered(agentId, chat.id, quoted, found.mentions);
+      this.maybeRegisterReplyWatch(agentId, connection, chat, text, sent, quoted, found.mentions, request.lineTaskId);
+    }
     return report("sent");
+  }
+
+  /** Auto-register a multi-item reply watch on outbound IM sends when Mingle Ding reply-watch is active. */
+  private maybeRegisterReplyWatch(
+    agentId: string,
+    connection: Connection,
+    chat: Chat,
+    text: string,
+    sent: readonly Message[],
+    quoted: Message | undefined,
+    mentions: readonly Mention[],
+    lineTaskId?: string,
+  ): void {
+    if (connection.platform === "local" || sent.length === 0) return;
+    const summaryLine = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (!summaryLine) return;
+    const { config: dingCfg, explicit } = this.store.dingConfig(agentId);
+    const applyDingRules = explicit || (connection.platform as string) === "dingtalk-personal";
+    if (!applyDingRules || !dingCfg.replyWatch.enabled || dingCfg.replyWatch.defaultUrgency === "off") return;
+
+    const targets: { readonly platformId: string; readonly name: string | null }[] = [];
+    const seen = new Set<string>();
+    const addTarget = (platformId: string | null | undefined, fallbackName?: string | null) => {
+      if (!platformId || platformId === connection.ownerId || seen.has(platformId)) return;
+      const contact = this.store.contactByPlatformId(chat.connectionId, platformId);
+      if (contact?.isBot) return;
+      seen.add(platformId);
+      targets.push({ platformId, name: contactName(contact) ?? fallbackName ?? null });
+    };
+
+    if (chat.kind === "dm") {
+      addTarget(chat.peerId, chat.name);
+    } else if (mentions.length > 0) {
+      for (const m of mentions) addTarget(m.id, m.name);
+    } else if (quoted?.direction === "in") {
+      addTarget(quoted.senderId, quoted.senderName);
+    }
+    if (targets.length === 0) return;
+
+    const firstSent = sent[0] as Message;
+    const sentMessageIds = [...new Set(sent.flatMap((m) => (m.platformId ? [m.id, m.platformId] : [m.id])))];
+    const firstDelayMin = dingCfg.replyWatch.backoffMinutes[0] ?? 5;
+    const nextCheckAt = firstSent.createdAt + firstDelayMin * 60_000;
+    const targetChatId = firstSent.chatId;
+
+    for (const target of targets) {
+      this.store.upsertReplyWatch({
+        agentId,
+        chatId: targetChatId,
+        targetPlatformId: target.platformId,
+        targetName: target.name,
+        sentMessageId: firstSent.id,
+        sentMessageIds,
+        lineTaskId: lineTaskId ?? null,
+        summary: summaryLine.slice(0, 120),
+        urgency: dingCfg.replyWatch.defaultUrgency,
+        ackCompletes: dingCfg.replyWatch.defaultAckCompletes,
+        maxChases: dingCfg.replyWatch.maxChases,
+        nextCheckAt,
+      });
+    }
   }
 
   /** Clear cached group rosters (call when blacklist entries change). */

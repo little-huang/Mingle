@@ -93,6 +93,7 @@ import { renderManual } from "./manual.ts";
 import { Outbox, type SendReport } from "./outbox.ts";
 import type { Paths } from "./paths.ts";
 import { Remotes, type RemoteTransport } from "./remotes.ts";
+import { formatAmbiguousWatchHint, matchReplyWatchInbound, ReplyWatchScheduler } from "./reply-watch.ts";
 import { AgentRuntime, type FailureInfo, type TextTrack } from "./runtime.ts";
 import { nextFire } from "./schedule.ts";
 import { BotHops, trigger } from "./trigger.ts";
@@ -362,6 +363,8 @@ export class Mingle {
   readonly brains: Brains;
   /** Built-in wrap-up and stalled-line watchdog for Mingle Ding. */
   readonly watchdog: DingWatchdog;
+  /** Built-in work-hours multi-item reply-watch follow-up scheduler. */
+  readonly replyWatchScheduler: ReplyWatchScheduler;
   /**
    * Check commands while they run (docs/spec.md 4.6): one per reminder, keyed by reminder id, and
    * the one-shot runs `reminder set --check` does first, keyed `probe:<agent>:<n>`. Each carries
@@ -449,6 +452,12 @@ export class Mingle {
       isPaused: (id) => this.paused.has(id) || this.deleting.has(id),
       isLineActive: (taskId) => this.lines.isActive(taskId),
       wakeLine: (taskId, prompt) => this.lines.wake(taskId, prompt),
+      wakeAgent: (id, body) => this.wakeWithLineNote(id, body),
+      log: (line) => this.log(line),
+    });
+    this.replyWatchScheduler = new ReplyWatchScheduler({
+      store: this.store,
+      isPaused: (id) => this.paused.has(id) || this.deleting.has(id),
       wakeAgent: (id, body) => this.wakeWithLineNote(id, body),
       log: (line) => this.log(line),
     });
@@ -548,6 +557,11 @@ export class Mingle {
         this.watchdog.tick();
       } catch (error) {
         this.log(`watchdog tick failed: ${(error as Error).message}`);
+      }
+      try {
+        this.replyWatchScheduler.tick();
+      } catch (error) {
+        this.log(`reply-watch tick failed: ${(error as Error).message}`);
       }
     }, tick);
     // Timers do not run while the computer sleeps: a tick that comes far later than due means it
@@ -2066,20 +2080,6 @@ export class Mingle {
     if (edit && !bot) return;
     const { config: dingCfg, explicit: hasDingCfg } = this.store.dingConfig(connection.agentId);
     const applyDingRules = hasDingCfg || (connection.platform as string) === "dingtalk-personal";
-    // Advance any active reply watch in this chat when another human replies.
-    if (!owner && !bot && applyDingRules) {
-      const watches = this.store
-        .replyWatches(connection.agentId, "watching")
-        .filter((w) => w.chatId === chat.id && (!w.targetPlatformId || w.targetPlatformId === inbound.sender.id));
-      const ackOnly = isAckMessage(inbound.text, dingCfg.noise.ackWords);
-      for (const w of watches) {
-        if (ackOnly && !w.ackCompletes) {
-          this.store.updateReplyWatch(w.id, { lastActivityAt: inbound.sentAt, backoffIndex: 0 });
-        } else {
-          this.store.updateReplyWatch(w.id, { status: "replied", lastActivityAt: inbound.sentAt });
-        }
-      }
-    }
     // A reply in a thread to a message in the chat it hangs off (a Feishu thread under the group's
     // message, docs/spec.md 4.13): the message it quotes is in the parent chat.
     const quoted = edit?.replyTo
@@ -2089,6 +2089,35 @@ export class Mingle {
           (parent ? this.store.messageByPlatformId(parent.id, inbound.replyTo) : undefined))
         : undefined;
     const replyTo = quoted?.id ?? null;
+    // Advance any active multi-item reply watch in this chat when another human replies (3-level matching).
+    let matchedWatchLineTaskId: string | null = null;
+    if (!owner && !bot && applyDingRules) {
+      const watches = this.store
+        .replyWatches(connection.agentId, "watching")
+        .filter((w) => w.chatId === chat.id && (!w.targetPlatformId || w.targetPlatformId === inbound.sender.id));
+      const ackOnly = isAckMessage(inbound.text, dingCfg.noise.ackWords);
+      const quotedIds = [inbound.replyTo, quoted?.id, quoted?.platformId];
+      for (const w of watches) {
+        const match = matchReplyWatchInbound(w, { quotedIds, text: inbound.text, ackOnly });
+        if (match.kind === "matched") {
+          if (match.item.lineTaskId && !matchedWatchLineTaskId) matchedWatchLineTaskId = match.item.lineTaskId;
+          if (ackOnly && !match.item.ackCompletes) {
+            this.store.touchReplyWatchItem(w.id, match.item.id, inbound.sentAt);
+          } else {
+            this.store.closeReplyWatchItem(w.id, match.item.id, "replied", inbound.sentAt);
+          }
+        } else if (match.kind === "ambiguous") {
+          this.store.updateReplyWatch(w.id, { lastActivityAt: inbound.sentAt, backoffIndex: 0 });
+          if (!ackOnly) {
+            const senderLabel = contactName(contact) ?? inbound.sender.name ?? inbound.sender.id;
+            this.wakeWithLineNote(
+              connection.agentId,
+              formatAmbiguousWatchHint(w, match.activeItems, senderLabel, inbound.text),
+            );
+          }
+        }
+      }
+    }
     const atAllHit = applyDingRules && dingCfg.triggers.atAll && /@所有人|@all\b/i.test(inbound.text);
     const aliasHit =
       applyDingRules &&
@@ -2248,7 +2277,13 @@ export class Mingle {
     // Auto-mention only human askers. Naming a bot in a live reply would hand the turn right back.
     const senderId = bot ? "" : inbound.sender.id;
     // A follow-up about work a line is doing goes straight to that line (docs/spec.md 4.13).
-    const line = this.lineFor(connection.agentId, chat, quoted);
+    const watchLine = matchedWatchLineTaskId
+      ? (() => {
+          const t = this.store.task(connection.agentId, matchedWatchLineTaskId);
+          return t && t.lineState !== null && t.status !== "closed" && t.lineState !== "ended" ? t : undefined;
+        })()
+      : undefined;
+    const line = this.lineFor(connection.agentId, chat, quoted) ?? watchLine;
     if (line) {
       if (live) {
         this.replies.open({

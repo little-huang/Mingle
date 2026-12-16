@@ -51,6 +51,18 @@ export interface OutboundDraft {
   readonly resolvedAt: number | null;
 }
 
+export interface ReplyWatchItem {
+  readonly id: string;
+  readonly lineTaskId: string | null;
+  readonly summary: string;
+  readonly sentMessageIds: readonly string[];
+  readonly ackCompletes: boolean;
+  readonly urgency: FollowUpUrgency;
+  readonly status: ReplyWatchStatus;
+  readonly lastActivityAt: number;
+  readonly createdAt: number;
+}
+
 export interface ReplyWatch {
   readonly id: string;
   readonly agentId: string;
@@ -68,6 +80,7 @@ export interface ReplyWatch {
   readonly lastActivityAt: number;
   readonly nextCheckAt: number;
   readonly backoffIndex: number;
+  readonly items: readonly ReplyWatchItem[];
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -2361,13 +2374,19 @@ export class Store {
     readonly targetPlatformId?: string | null;
     readonly targetName?: string | null;
     readonly sentMessageId?: string | null;
+    readonly sentMessageIds?: readonly string[];
+    readonly lineTaskId?: string | null;
     readonly summary: string;
     readonly urgency: FollowUpUrgency;
     readonly ackCompletes: boolean;
     readonly maxChases: number;
     readonly nextCheckAt: number;
   }): ReplyWatch {
-    const now = Date.now();
+    const now = this.now();
+    const sentIds = dedupeIds([...(input.sentMessageIds ?? []), ...(input.sentMessageId ? [input.sentMessageId] : [])]);
+    const latestSentId = input.sentMessageId ?? sentIds[0] ?? null;
+    const cleanSummary = input.summary.trim().slice(0, 200);
+    const lineTaskId = input.lineTaskId ?? null;
     const existing = this.stmt(
       `SELECT w.*, c.name AS chat_name
        FROM reply_watches w
@@ -2377,40 +2396,102 @@ export class Store {
        LIMIT 1`,
     ).get(input.agentId, input.chatId, input.targetPlatformId ?? null) as Row | undefined;
     if (existing) {
-      const mergedSummary = existing.summary
-        ? `${String(existing.summary)}\n${input.summary}`.slice(-500)
-        : input.summary;
+      const cur = toReplyWatch(existing);
+      const items = [...cur.items];
+      const matchIdx = items.findIndex(
+        (item) =>
+          item.status === "watching" &&
+          ((lineTaskId !== null && item.lineTaskId === lineTaskId) ||
+            (lineTaskId === null && item.lineTaskId === null && item.summary === cleanSummary)),
+      );
+      if (matchIdx >= 0) {
+        const prev = items[matchIdx] as ReplyWatchItem;
+        items[matchIdx] = {
+          ...prev,
+          summary: cleanSummary || prev.summary,
+          sentMessageIds: dedupeIds([...prev.sentMessageIds, ...sentIds]),
+          urgency: stricterUrgency(prev.urgency, input.urgency),
+          ackCompletes: prev.ackCompletes && input.ackCompletes,
+          lastActivityAt: now,
+        };
+      } else {
+        items.push({
+          id: shortId("wi"),
+          lineTaskId,
+          summary: cleanSummary,
+          sentMessageIds: sentIds,
+          ackCompletes: input.ackCompletes,
+          urgency: input.urgency,
+          status: "watching",
+          lastActivityAt: now,
+          createdAt: now,
+        });
+      }
+      const agg = aggregateReplyWatchItems(items, {
+        urgency: input.urgency,
+        ackCompletes: input.ackCompletes,
+        summary: cleanSummary,
+      });
       this.stmt(
         `UPDATE reply_watches
          SET sent_message_id = COALESCE(?, sent_message_id),
+             target_name = COALESCE(?, target_name),
              summary = ?,
+             urgency = ?,
+             ack_completes = ?,
+             items_json = ?,
              last_activity_at = ?,
              next_check_at = ?,
              backoff_index = 0,
              updated_at = ?
          WHERE id = ?`,
-      ).run(input.sentMessageId ?? null, mergedSummary, now, input.nextCheckAt, now, String(existing.id));
-      return this.replyWatch(String(existing.id)) as ReplyWatch;
+      ).run(
+        latestSentId,
+        input.targetName ?? null,
+        agg.summary,
+        agg.urgency,
+        agg.ackCompletes ? 1 : 0,
+        JSON.stringify(items),
+        now,
+        input.nextCheckAt,
+        now,
+        cur.id,
+      );
+      return this.replyWatch(cur.id) as ReplyWatch;
     }
     const id = shortId("w");
+    const items: ReplyWatchItem[] = [
+      {
+        id: shortId("wi"),
+        lineTaskId,
+        summary: cleanSummary,
+        sentMessageIds: sentIds,
+        ackCompletes: input.ackCompletes,
+        urgency: input.urgency,
+        status: "watching",
+        lastActivityAt: now,
+        createdAt: now,
+      },
+    ];
     this.stmt(
       `INSERT INTO reply_watches
        (id, agent_id, chat_id, target_platform_id, target_name, sent_message_id, summary, urgency, ack_completes,
-        status, chase_count, max_chases, last_activity_at, next_check_at, backoff_index, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', 0, ?, ?, ?, 0, ?, ?)`,
+        status, chase_count, max_chases, last_activity_at, next_check_at, backoff_index, items_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', 0, ?, ?, ?, 0, ?, ?, ?)`,
     ).run(
       id,
       input.agentId,
       input.chatId,
       input.targetPlatformId ?? null,
       input.targetName ?? null,
-      input.sentMessageId ?? null,
-      input.summary.slice(0, 500),
+      latestSentId,
+      cleanSummary.slice(0, 500),
       input.urgency,
       input.ackCompletes ? 1 : 0,
       input.maxChases,
       now,
       input.nextCheckAt,
+      JSON.stringify(items),
       now,
       now,
     );
@@ -2427,6 +2508,71 @@ export class Store {
     return row ? toReplyWatch(row) : undefined;
   }
 
+  /** Close a single item inside a watch; closes the parent watch only when no watching items remain. */
+  closeReplyWatchItem(
+    watchId: string,
+    itemId: string,
+    status: "replied" | "completed" | "cancelled",
+    atMs?: number,
+  ): ReplyWatch | undefined {
+    const cur = this.replyWatch(watchId);
+    if (!cur) return undefined;
+    const now = this.now();
+    const activityAt = atMs ?? now;
+    let changed = false;
+    const items = cur.items.map((item) => {
+      if (item.id !== itemId) return item;
+      changed = true;
+      return { ...item, status, lastActivityAt: activityAt };
+    });
+    if (!changed) return cur;
+    const remaining = items.filter((item) => item.status === "watching");
+    const parentStatus: ReplyWatchStatus = remaining.length === 0 ? status : "watching";
+    const agg = aggregateReplyWatchItems(items, {
+      urgency: cur.urgency,
+      ackCompletes: cur.ackCompletes,
+      summary: cur.summary,
+    });
+    this.stmt(
+      `UPDATE reply_watches
+       SET status = ?,
+           summary = ?,
+           urgency = ?,
+           ack_completes = ?,
+           items_json = ?,
+           last_activity_at = ?,
+           backoff_index = CASE WHEN ? = 'watching' THEN 0 ELSE backoff_index END,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      parentStatus,
+      agg.summary,
+      agg.urgency,
+      agg.ackCompletes ? 1 : 0,
+      JSON.stringify(items),
+      activityAt,
+      parentStatus,
+      now,
+      watchId,
+    );
+    return this.replyWatch(watchId);
+  }
+
+  /** Record an ack/progress ping on a single item without closing it (resets the chase clock). */
+  touchReplyWatchItem(watchId: string, itemId: string, atMs?: number): ReplyWatch | undefined {
+    const cur = this.replyWatch(watchId);
+    if (!cur) return undefined;
+    const now = this.now();
+    const activityAt = atMs ?? now;
+    const items = cur.items.map((item) => (item.id === itemId ? { ...item, lastActivityAt: activityAt } : item));
+    this.stmt(
+      `UPDATE reply_watches
+       SET items_json = ?, last_activity_at = ?, backoff_index = 0, updated_at = ?
+       WHERE id = ?`,
+    ).run(JSON.stringify(items), activityAt, now, watchId);
+    return this.replyWatch(watchId);
+  }
+
   updateReplyWatch(
     id: string,
     patch: {
@@ -2440,18 +2586,29 @@ export class Store {
   ): ReplyWatch | undefined {
     const cur = this.replyWatch(id);
     if (!cur) return undefined;
-    const now = Date.now();
+    const now = this.now();
+    const nextStatus = patch.status ?? cur.status;
+    const nextUrgency = patch.urgency ?? cur.urgency;
+    const items =
+      patch.status && patch.status !== "watching"
+        ? cur.items.map((item) =>
+            item.status === "watching"
+              ? { ...item, status: nextStatus, lastActivityAt: patch.lastActivityAt ?? item.lastActivityAt }
+              : item,
+          )
+        : cur.items;
     this.stmt(
       `UPDATE reply_watches
-       SET status = ?, chase_count = ?, last_activity_at = ?, next_check_at = ?, backoff_index = ?, urgency = ?, updated_at = ?
+       SET status = ?, chase_count = ?, last_activity_at = ?, next_check_at = ?, backoff_index = ?, urgency = ?, items_json = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
-      patch.status ?? cur.status,
+      nextStatus,
       patch.chaseCount ?? cur.chaseCount,
       patch.lastActivityAt ?? cur.lastActivityAt,
       patch.nextCheckAt ?? cur.nextCheckAt,
       patch.backoffIndex ?? cur.backoffIndex,
-      patch.urgency ?? cur.urgency,
+      nextUrgency,
+      JSON.stringify(items),
       now,
       id,
     );
@@ -2671,6 +2828,104 @@ function toDraft(r: Row): OutboundDraft {
   };
 }
 
+const URGENCY_RANK: Readonly<Record<FollowUpUrgency, number>> = {
+  off: 0,
+  low: 1,
+  normal: 2,
+  urgent: 3,
+};
+
+function stricterUrgency(a: FollowUpUrgency, b: FollowUpUrgency): FollowUpUrgency {
+  return URGENCY_RANK[b] > URGENCY_RANK[a] ? b : a;
+}
+
+function dedupeIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    const v = raw.trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+function aggregateReplyWatchItems(
+  items: readonly ReplyWatchItem[],
+  fallback: { readonly urgency: FollowUpUrgency; readonly ackCompletes: boolean; readonly summary: string },
+): { readonly urgency: FollowUpUrgency; readonly ackCompletes: boolean; readonly summary: string } {
+  const active = items.filter((item) => item.status === "watching");
+  const pool = active.length > 0 ? active : items;
+  if (pool.length === 0) return fallback;
+  let urgency: FollowUpUrgency = "off";
+  for (const item of pool) urgency = stricterUrgency(urgency, item.urgency);
+  const ackCompletes = pool.every((item) => item.ackCompletes);
+  const summary = pool
+    .map((item) => item.summary.trim())
+    .filter(Boolean)
+    .join("；")
+    .slice(0, 500);
+  return { urgency, ackCompletes, summary: summary || fallback.summary };
+}
+
+function parseReplyWatchItems(r: Row): ReplyWatchItem[] {
+  if (typeof r.items_json === "string" && r.items_json.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(r.items_json);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const out: ReplyWatchItem[] = [];
+        for (const raw of parsed) {
+          if (!raw || typeof raw !== "object") continue;
+          const rec = raw as Record<string, unknown>;
+          const id = typeof rec.id === "string" && rec.id ? rec.id : shortId("wi");
+          const sentMessageIds = Array.isArray(rec.sentMessageIds)
+            ? dedupeIds(rec.sentMessageIds.filter((s): s is string => typeof s === "string"))
+            : [];
+          const urgency =
+            rec.urgency === "off" || rec.urgency === "low" || rec.urgency === "normal" || rec.urgency === "urgent"
+              ? rec.urgency
+              : (String(r.urgency) as FollowUpUrgency);
+          const status =
+            rec.status === "watching" ||
+            rec.status === "replied" ||
+            rec.status === "chased_max" ||
+            rec.status === "completed" ||
+            rec.status === "cancelled"
+              ? rec.status
+              : (String(r.status) as ReplyWatchStatus);
+          out.push({
+            id,
+            lineTaskId: typeof rec.lineTaskId === "string" && rec.lineTaskId ? rec.lineTaskId : null,
+            summary: typeof rec.summary === "string" ? rec.summary : String(r.summary),
+            sentMessageIds,
+            ackCompletes: typeof rec.ackCompletes === "boolean" ? rec.ackCompletes : Number(r.ack_completes ?? 0) === 1,
+            urgency,
+            status,
+            lastActivityAt: typeof rec.lastActivityAt === "number" ? rec.lastActivityAt : Number(r.last_activity_at),
+            createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Number(r.created_at),
+          });
+        }
+        if (out.length > 0) return out;
+      }
+    } catch {}
+  }
+  const sentId = str(r.sent_message_id);
+  return [
+    {
+      id: "legacy",
+      lineTaskId: null,
+      summary: String(r.summary),
+      sentMessageIds: sentId ? [sentId] : [],
+      ackCompletes: Number(r.ack_completes ?? 0) === 1,
+      urgency: String(r.urgency) as FollowUpUrgency,
+      status: String(r.status) as ReplyWatchStatus,
+      lastActivityAt: Number(r.last_activity_at),
+      createdAt: Number(r.created_at),
+    },
+  ];
+}
+
 function toReplyWatch(r: Row): ReplyWatch {
   return {
     id: String(r.id),
@@ -2689,6 +2944,7 @@ function toReplyWatch(r: Row): ReplyWatch {
     lastActivityAt: Number(r.last_activity_at),
     nextCheckAt: Number(r.next_check_at),
     backoffIndex: Number(r.backoff_index ?? 0),
+    items: parseReplyWatchItems(r),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
