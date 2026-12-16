@@ -67,6 +67,7 @@ import {
 import { coldRebuildFor } from "./cold.ts";
 import { diagnosisPrompt } from "./diagnose.ts";
 import { type DingRulesConfig, isAckMessage, isStaleMessage, isWithinWorkHours } from "./ding-rules.ts";
+import { DingWatchdog } from "./ding-watchdog.ts";
 import { checkEnvName, checkEnvValue, decodeEnvValue, encodeEnvValue, envRef } from "./env.ts";
 import { MingleError, notFound } from "./errors.ts";
 import { formatHeard, formatReminder, formatUnmuted, renderMessage } from "./format.ts";
@@ -359,6 +360,8 @@ export class Mingle {
   private readonly signInVersions = new Map<string, number>();
   /** Installs and sign-ins of harnesses, run for the console. */
   readonly brains: Brains;
+  /** Built-in wrap-up and stalled-line watchdog for Mingle Ding. */
+  readonly watchdog: DingWatchdog;
   /**
    * Check commands while they run (docs/spec.md 4.6): one per reminder, keyed by reminder id, and
    * the one-shot runs `reminder set --check` does first, keyed `probe:<agent>:<n>`. Each carries
@@ -439,6 +442,14 @@ export class Mingle {
       onSettled: (taskId, outcome) => {
         for (const id of this.replies.openForScope(lineScope(taskId))) this.replies.settle(id, outcome);
       },
+      log: (line) => this.log(line),
+    });
+    this.watchdog = new DingWatchdog({
+      store: this.store,
+      isPaused: (id) => this.paused.has(id) || this.deleting.has(id),
+      isLineActive: (taskId) => this.lines.isActive(taskId),
+      wakeLine: (taskId, prompt) => this.lines.wake(taskId, prompt),
+      wakeAgent: (id, body) => this.wakeWithLineNote(id, body),
       log: (line) => this.log(line),
     });
     // A new install or sign-in can change which harnesses are usable and which models they offer.
@@ -532,6 +543,11 @@ export class Mingle {
         this.tidyMemories();
       } catch (error) {
         this.log(`memory tidy-up tick failed: ${(error as Error).message}`);
+      }
+      try {
+        this.watchdog.tick();
+      } catch (error) {
+        this.log(`watchdog tick failed: ${(error as Error).message}`);
       }
     }, tick);
     // Timers do not run while the computer sleeps: a tick that comes far later than due means it

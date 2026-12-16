@@ -170,6 +170,12 @@ export class Lines {
     return this.deps.store.activeLines(agentId).length;
   }
 
+  /** True when a line currently has a live turn or pending input scheduled in memory. */
+  isActive(taskId: string): boolean {
+    const line = this.lines.get(taskId);
+    return Boolean(line && (line.active || line.pending.length > 0));
+  }
+
   /** The owner stopped one task: its line ends for good. */
   async end(taskId: string): Promise<void> {
     const line = this.lines.get(taskId);
