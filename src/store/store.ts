@@ -2614,6 +2614,25 @@ export class Store {
     );
     return this.replyWatch(id);
   }
+
+  patrolSeenIds(agentId: string, source: "minutes" | "todo"): Set<string> {
+    const rows = this.stmt("SELECT item_id FROM ding_patrol_seen WHERE agent_id = ? AND source = ?").all(
+      agentId,
+      source,
+    ) as Row[];
+    return new Set(rows.map((r) => String(r.item_id)));
+  }
+
+  markPatrolSeen(agentId: string, source: "minutes" | "todo", itemIds: readonly string[]): void {
+    if (itemIds.length === 0) return;
+    const now = this.now();
+    const stmt = this.stmt(
+      "INSERT OR IGNORE INTO ding_patrol_seen (agent_id, source, item_id, seen_at) VALUES (?, ?, ?, ?)",
+    );
+    for (const id of itemIds) {
+      if (id) stmt.run(agentId, source, id, now);
+    }
+  }
 }
 
 const str = (v: SQLInputValue | undefined): string | null => (v === null || v === undefined ? null : String(v));

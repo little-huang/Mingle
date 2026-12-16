@@ -70,6 +70,7 @@ import { type DingRulesConfig, isAckMessage, isStaleMessage, isWithinWorkHours }
 import { DingWatchdog } from "./ding-watchdog.ts";
 import { checkEnvName, checkEnvValue, decodeEnvValue, encodeEnvValue, envRef } from "./env.ts";
 import { MingleError, notFound } from "./errors.ts";
+import { DingExtraSources } from "./extra-sources.ts";
 import { formatHeard, formatReminder, formatUnmuted, renderMessage } from "./format.ts";
 import { checkHandoff, handoffPrompt } from "./handoff.ts";
 import {
@@ -365,6 +366,8 @@ export class Mingle {
   readonly watchdog: DingWatchdog;
   /** Built-in work-hours multi-item reply-watch follow-up scheduler. */
   readonly replyWatchScheduler: ReplyWatchScheduler;
+  /** Built-in read-only DingTalk AI Minutes and assigned Todo patrol. */
+  readonly extraSources: DingExtraSources;
   /**
    * Check commands while they run (docs/spec.md 4.6): one per reminder, keyed by reminder id, and
    * the one-shot runs `reminder set --check` does first, keyed `probe:<agent>:<n>`. Each carries
@@ -456,6 +459,12 @@ export class Mingle {
       log: (line) => this.log(line),
     });
     this.replyWatchScheduler = new ReplyWatchScheduler({
+      store: this.store,
+      isPaused: (id) => this.paused.has(id) || this.deleting.has(id),
+      wakeAgent: (id, body) => this.wakeWithLineNote(id, body),
+      log: (line) => this.log(line),
+    });
+    this.extraSources = new DingExtraSources({
       store: this.store,
       isPaused: (id) => this.paused.has(id) || this.deleting.has(id),
       wakeAgent: (id, body) => this.wakeWithLineNote(id, body),
@@ -563,6 +572,9 @@ export class Mingle {
       } catch (error) {
         this.log(`reply-watch tick failed: ${(error as Error).message}`);
       }
+      void this.extraSources.tick().catch((error) => {
+        this.log(`extra-sources tick failed: ${(error as Error).message}`);
+      });
     }, tick);
     // Timers do not run while the computer sleeps: a tick that comes far later than due means it
     // slept, and its connections are likely dead without knowing it yet (docs/spec.md 7.1).
@@ -2091,7 +2103,8 @@ export class Mingle {
     const replyTo = quoted?.id ?? null;
     // Advance any active multi-item reply watch in this chat when another human replies (3-level matching).
     let matchedWatchLineTaskId: string | null = null;
-    if (!owner && !bot && applyDingRules) {
+    let watchReplyTriggered = false;
+    if (!owner && !bot && applyDingRules && !inbound.earlier) {
       const watches = this.store
         .replyWatches(connection.agentId, "watching")
         .filter((w) => w.chatId === chat.id && (!w.targetPlatformId || w.targetPlatformId === inbound.sender.id));
@@ -2105,6 +2118,7 @@ export class Mingle {
             this.store.touchReplyWatchItem(w.id, match.item.id, inbound.sentAt);
           } else {
             this.store.closeReplyWatchItem(w.id, match.item.id, "replied", inbound.sentAt);
+            if (!ackOnly) watchReplyTriggered = true;
           }
         } else if (match.kind === "ambiguous") {
           this.store.updateReplyWatch(w.id, { lastActivityAt: inbound.sentAt, backoffIndex: 0 });
@@ -2143,6 +2157,7 @@ export class Mingle {
       ? (isMention && dingCfg.triggers.atMe) ||
         (isQuote && dingCfg.triggers.quoteMe) ||
         atAllHit ||
+        watchReplyTriggered ||
         (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined)
       : inbound.addressedToBot ||
         quoted?.direction === "out" ||

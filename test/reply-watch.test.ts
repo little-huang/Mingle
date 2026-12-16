@@ -1,8 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { Capabilities, ChannelConnection, OutboundMessage, SendResult } from "../src/channels/channel.ts";
 import { Outbox } from "../src/core/outbox.ts";
 import { matchReplyWatchInbound, ReplyWatchScheduler } from "../src/core/reply-watch.ts";
 import { Store } from "../src/store/store.ts";
+import { type Rig, rig, until } from "./helpers.ts";
+
+let currentRig: Rig | undefined;
+afterEach(async () => {
+  await currentRig?.close();
+  currentRig = undefined;
+});
 
 function fakeChannel(): ChannelConnection {
   let seq = 0;
@@ -270,5 +277,58 @@ describe("multi-task-line reply watches", () => {
     expect(watch?.items.map((i) => i.lineTaskId)).toEqual(["t-nav", "t-jenkins"]);
     expect(watch?.items[0]?.sentMessageIds).toContain("plat-msg-1");
     expect(watch?.items[1]?.sentMessageIds).toContain("plat-msg-2");
+  });
+
+  it("wakes the agent in real time when a watched target replies in a group without @ or quote", async () => {
+    const prompts: string[] = [];
+    currentRig = await rig(async (turn) => {
+      prompts.push(turn.input);
+    });
+    const { mingle, channel, agentId, admin } = currentRig;
+
+    // Seed group & contact by having the owner greet first so the group is admitted
+    channel.receive({
+      text: "@Alex hi",
+      chat: { platformId: "g_watch", kind: "group", name: "联调群" },
+      addressedToBot: true,
+      mentioned: true,
+    });
+    await until(() => mingle.store.agentChats(agentId).some((c) => c.platformId === "g_watch"));
+    const chat = mingle.store.agentChats(agentId).find((c) => c.platformId === "g_watch");
+    if (!chat) throw new Error("expected g_watch chat");
+
+    await admin("PUT", `/v1/admin/agents/${agentId}/ding-config`, {
+      replyWatch: { enabled: true, defaultUrgency: "normal" },
+    });
+    mingle.store.setChatOutboundPolicy(chat.id, "auto");
+    const connId = chat.connectionId;
+    const targetContact = mingle.store.touchContact(connId, "u_yangyu", "羊羽");
+    mingle.store.setContactAccess(targetContact.id, "allowed");
+
+    const watch = mingle.store.upsertReplyWatch({
+      agentId,
+      chatId: chat.id,
+      targetPlatformId: "u_yangyu",
+      targetName: "羊羽",
+      summary: "请确认移动端导航胶囊样式",
+      urgency: "normal",
+      ackCompletes: false,
+      maxChases: 2,
+      nextCheckAt: Date.now() + 60_000,
+    });
+
+    const beforeCount = prompts.length;
+    // Target replies in the group WITHOUT @-ing or quoting the bot
+    channel.receive({
+      text: "导航胶囊样式我测过了，按钮位置偏右了 2px",
+      sender: { id: "u_yangyu", name: "羊羽", isBot: false },
+      chat: { platformId: "g_watch", kind: "group", name: "联调群" },
+      addressedToBot: false,
+      mentioned: false,
+    });
+
+    await until(() => prompts.length > beforeCount);
+    expect(prompts.some((p) => p.includes("按钮位置偏右了 2px"))).toBe(true);
+    expect(mingle.store.replyWatch(watch.id)?.status).toBe("replied");
   });
 });
