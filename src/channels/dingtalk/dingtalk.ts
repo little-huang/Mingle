@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { promisify } from "node:util";
 import { DWClient, TOPIC_ROBOT } from "dingtalk-stream";
@@ -50,6 +51,106 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".bmp"]);
 /** The app is started from Finder, so Homebrew's bin directories are not on its PATH. */
 const FFMPEG_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+const DWS_DIRS = [join(homedir(), ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+function findDwsBin(): string | undefined {
+  for (const dir of DWS_DIRS) {
+    const candidate = join(dir, "dws");
+    try {
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Not present or not executable in this directory.
+    }
+  }
+  return undefined;
+}
+
+export interface DingtalkQuoteReply {
+  readonly robotCode: string;
+  readonly conversationId: string;
+  readonly replyTo: string;
+  readonly text: string;
+  readonly atUserIds: readonly string[];
+  readonly staffId?: string;
+}
+
+export type DingtalkQuoteReplyFn = (input: DingtalkQuoteReply) => Promise<string | undefined>;
+
+/**
+ * Native DingTalk group quote-reply via `dws chat message send-by-bot --reply --ref-sender`.
+ * Resolves `senderOpenDingTalkId` via `dws chat message list-by-ids` once per colleague and caches
+ * `staffId -> openDingTalkId` in memory; returns `undefined` on any failure so callers fall back
+ * seamlessly to `sendMentioning` / `sendMarkdown`.
+ */
+function createDwsQuoteReply(): DingtalkQuoteReplyFn {
+  const run = promisify(execFile);
+  const staffToOpenId = new Map<string, string>();
+  return async (input) => {
+    const dws = findDwsBin();
+    if (!dws) return undefined;
+    const env = {
+      ...process.env,
+      PATH: `${DWS_DIRS.join(":")}:${process.env.PATH ?? ""}`,
+      // Keep dws-at-guard's CEO noSend check active; disable only plain-@ check so code tokens
+      // like `@override` inside markdown replies are not falsely blocked.
+      DWS_AT_GUARD: "off",
+    };
+    let refSender = input.staffId ? staffToOpenId.get(input.staffId) : undefined;
+    if (!refSender) {
+      try {
+        const { stdout } = await run(
+          dws,
+          ["chat", "message", "list-by-ids", "--msg-ids", input.replyTo, "--format", "json"],
+          { env, timeout: 10_000 },
+        );
+        const parsed = JSON.parse(stdout) as {
+          result?: { messages?: { senderOpenDingTalkId?: string }[] };
+          messages?: { senderOpenDingTalkId?: string }[];
+        };
+        const msg = parsed.result?.messages?.[0] ?? parsed.messages?.[0];
+        if (msg?.senderOpenDingTalkId) {
+          refSender = msg.senderOpenDingTalkId;
+          if (input.staffId) {
+            staffToOpenId.set(input.staffId, refSender);
+            if (staffToOpenId.size > 500) {
+              const oldest = staffToOpenId.keys().next().value;
+              if (oldest !== undefined) staffToOpenId.delete(oldest);
+            }
+          }
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    if (!refSender) return undefined;
+    const args = [
+      "chat",
+      "message",
+      "send-by-bot",
+      "--robot-code",
+      input.robotCode,
+      "--conversation-id",
+      input.conversationId,
+      "--reply",
+      input.replyTo,
+      "--ref-sender",
+      refSender,
+    ];
+    if (input.atUserIds.length > 0) {
+      args.push("--at-user-ids", input.atUserIds.join(","));
+    }
+    args.push("--text", input.text, "--format", "json", "--yes");
+    try {
+      const { stdout } = await run(dws, args, { env, timeout: 15_000 });
+      const parsed = JSON.parse(stdout) as { success?: boolean; result?: { processQueryKey?: string } };
+      if (!parsed.success) return undefined;
+      return parsed.result?.processQueryKey || `out-${randomUUID()}`;
+    } catch {
+      return undefined;
+    }
+  };
+}
 
 /**
  * An mp4's length in whole seconds and its first frame as a JPEG: a video message needs both.
@@ -79,7 +180,7 @@ async function videoPoster(path: string): Promise<{ seconds: string; poster: Buf
 }
 
 const CAPABILITIES: Capabilities = {
-  quoteReply: false,
+  quoteReply: true,
   reactions: true,
   typingIndicator: false,
   fileUpload: true,
@@ -278,10 +379,13 @@ export type DingtalkApi = ReturnType<typeof dingtalkApi>;
 export interface DingtalkOptions {
   readonly api?: DingtalkApi;
   readonly createClient?: (credentials: { clientId: string; clientSecret: string }) => StreamClientLike;
+  readonly quoteReply?: DingtalkQuoteReplyFn;
 }
 
 export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
   const api = options.api ?? dingtalkApi();
+  // Use dws native group quote-reply in live mode; stay strictly offline when tests mock `api`.
+  const quoteReply = options.quoteReply ?? (options.api ? undefined : createDwsQuoteReply());
   const create =
     options.createClient ??
     ((c) =>
@@ -634,29 +738,69 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
         capabilities: () => CAPABILITIES,
 
         async send(message: OutboundMessage): Promise<SendResult> {
-          const degraded: Degradation[] = message.replyTo ? ["quote_dropped"] : [];
+          const degraded: Degradation[] = [];
           let sentAny = false;
+          let sentPlatformId = `out-${randomUUID()}`;
           let files = message.files ?? [];
           try {
             if (message.text) {
               const embedded = await embedImages(message.text, files);
               files = embedded.rest;
-              const mentioning =
-                message.chat.kind !== "dm" &&
-                message.mentions?.length &&
-                mentionSpots(embedded.text, message.mentions).length > 0;
-              if (!mentioning || !(await sendMentioning(message.chat, embedded.text, message.mentions ?? []))) {
-                await sendMarkdown(message.chat, embedded.text);
-                if (mentioning) degraded.push("mentions_plain");
+              let text = embedded.text;
+              let mentions = message.mentions ?? [];
+              const origin = message.replyTo ? origins.get(message.replyTo) : undefined;
+              // Because group AI live cards are disabled, a group `reply` whose text omits @asker
+              // would lose its @-mention. Auto-prepend a clickable @asker unless already mentioned.
+              if (message.chat.kind !== "dm" && message.replyTo && origin?.staffId) {
+                const label = origin.nick || origin.staffId;
+                const withOrigin = mentions.some((m) => m.id === origin.staffId && m.name === label)
+                  ? mentions
+                  : [{ id: origin.staffId, name: label }, ...mentions];
+                const alreadyMentioned =
+                  mentionSpots(text, withOrigin).some((s) => s.mention.id === origin.staffId) ||
+                  text.includes(`@${origin.staffId}`);
+                mentions = withOrigin;
+                if (!alreadyMentioned) {
+                  text = `@${label} ${text}`;
+                }
               }
-              sentAny = true;
+              const mentioning =
+                message.chat.kind !== "dm" && mentions.length > 0 && mentionSpots(text, mentions).length > 0;
+              // Prefer DingTalk native group quote-reply (grey quote card + clickable @) when replying
+              // with plain text/markdown (no inline uploaded mediaId images embedded into the markdown).
+              let quotedOk = false;
+              if (message.chat.kind !== "dm" && message.replyTo && quoteReply && embedded.text === message.text) {
+                const ids = mentioning ? [...new Set(mentionSpots(text, mentions).map((s) => s.mention.id))] : [];
+                const body = mentioning ? renderMentions(text, mentions, (m) => `@${m.id}`) : text;
+                const qid = await quoteReply({
+                  robotCode,
+                  conversationId: message.chat.platformId,
+                  replyTo: message.replyTo,
+                  text: body,
+                  atUserIds: ids,
+                  ...(origin?.staffId ? { staffId: origin.staffId } : {}),
+                }).catch(() => undefined);
+                if (qid) {
+                  quotedOk = true;
+                  sentPlatformId = qid;
+                  sentAny = true;
+                }
+              }
+              if (!quotedOk) {
+                if (message.replyTo) degraded.push("quote_dropped");
+                if (!mentioning || !(await sendMentioning(message.chat, text, mentions))) {
+                  await sendMarkdown(message.chat, text);
+                  if (mentioning) degraded.push("mentions_plain");
+                }
+                sentAny = true;
+              }
             }
             for (const file of files) {
               if (await sendFile(message.chat, file)) sentAny = true;
               else if (!degraded.includes("files_dropped")) degraded.push("files_dropped");
             }
             if (!sentAny) return { kind: "failed", code: "too_large", retryable: false };
-            return { kind: "sent", platformId: `out-${randomUUID()}`, degraded };
+            return { kind: "sent", platformId: sentPlatformId, degraded };
           } catch (error) {
             // The text, or some files, are out already: report what was sent rather than invite a resend.
             if (sentAny) {

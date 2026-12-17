@@ -545,6 +545,27 @@ describe("dingtalk connection", () => {
 
     // Group chats intentionally skip AI cards so all group @-mentions go through real SessionWebhook delivery.
     expect(await connection.startLive?.(group, { replyTo: "msg1", initial: "…" })).toBeUndefined();
+
+    // Group reply without explicit @ in text auto-prepends a real clickable @ of the asker.
+    await connection.send({ chat: group, text: "收到，马上处理", replyTo: "msg1" });
+    // Group reply that already mentions the asker (even via alias) does not duplicate the @.
+    await connection.send({
+      chat: group,
+      text: "@小张 收到",
+      replyTo: "msg1",
+      mentions: [{ id: "staff1", name: "小张" }],
+    });
+    const replyCalls = http.calls.filter((c) => c.path === "/robot/sendBySession").slice(-2);
+    expect(replyCalls[0]?.body).toEqual({
+      msgtype: "markdown",
+      markdown: { title: "@张三 收到，马上处理", text: "@staff1 收到，马上处理" },
+      at: { atUserIds: ["staff1"], isAtAll: false },
+    });
+    expect(replyCalls[1]?.body).toEqual({
+      msgtype: "markdown",
+      markdown: { title: "@小张 收到", text: "@staff1 收到" },
+      at: { atUserIds: ["staff1"], isAtAll: false },
+    });
     await connection.close();
   });
 
@@ -582,6 +603,55 @@ describe("dingtalk connection", () => {
     expect(await send()).toMatchObject({ kind: "sent", degraded: [] });
     expect(http.calls.filter((c) => c.path === "/robot/sendBySession")).toHaveLength(1);
     expect(http.calls.filter((c) => c.path === "/v1.0/robot/groupMessages/send")).toHaveLength(2);
+    await connection.close();
+  });
+
+  it("uses native quote-reply for group replies and falls back cleanly on error", async () => {
+    const http = fakeHttp({
+      "/v1.0/oauth2/accessToken": () => ({ accessToken: "tok", expireIn: 7200 }),
+    });
+    const stream = fakeStream();
+    const quotedCalls: unknown[] = [];
+    let shouldSucceed = true;
+    const connection = await dingtalkChannel({
+      api: dingtalkApi(http.fetchImpl),
+      createClient: () => stream.client,
+      quoteReply: async (input) => {
+        quotedCalls.push(input);
+        return shouldSucceed ? "msgQuotedOk==" : undefined;
+      },
+    }).connect(
+      { clientId: "ding1", clientSecret: "sec", name: "Alex" },
+      { onMessage: () => {}, onState: () => {}, onMembership: () => {} },
+    );
+    stream.push("cb1", {
+      ...base,
+      conversationType: "2",
+      msgtype: "text",
+      text: { content: "hi" },
+      sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+      sessionWebhookExpiredTime: Date.now() + 3_600_000,
+    });
+    await until(() => stream.acks.includes("cb1"), 1000);
+
+    const group = { platformId: "cid1", kind: "group" as const };
+    const r1 = await connection.send({ chat: group, text: "收到，马上改", replyTo: "msg1" });
+    expect(r1).toEqual({ kind: "sent", platformId: "msgQuotedOk==", degraded: [] });
+    expect(quotedCalls[0]).toEqual({
+      robotCode: "ding1",
+      conversationId: "cid1",
+      replyTo: "msg1",
+      text: "@staff1 收到，马上改",
+      atUserIds: ["staff1"],
+      staffId: "staff1",
+    });
+    expect(http.calls.filter((c) => c.path === "/robot/sendBySession")).toHaveLength(0);
+
+    // When native quote-reply fails (e.g. old message or dws unavailable), falls back to clickable @ send.
+    shouldSucceed = false;
+    const r2 = await connection.send({ chat: group, text: "收到，降级发", replyTo: "msg1" });
+    expect(r2).toMatchObject({ kind: "sent", degraded: ["quote_dropped"] });
+    expect(http.calls.filter((c) => c.path === "/robot/sendBySession")).toHaveLength(1);
     await connection.close();
   });
 });

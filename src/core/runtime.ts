@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { type Failure, failureOf, type Harness, type HarnessSession } from "../harness/harness.ts";
 import { type Agent, type AgentStatus, contactName, type Store } from "../store/store.ts";
 import {
@@ -246,6 +248,10 @@ export class AgentRuntime {
   private sessionSignIn: string;
   /** Bumped when a session is replaced or disposed: a retired session's events are dropped. */
   private generation = 0;
+  /** SHA-256 prefix of the latest ROLE.md (+ styleHint) delivered to this session, for live/resumed hot-reload. */
+  private deliveredGuideHash: string | null = null;
+  /** Agent env var names used when the current session opened, so hot-reloaded guides match. */
+  private sessionEnvNames: string[] = [];
 
   private readonly agentId: string;
   private readonly deps: RuntimeDeps;
@@ -587,7 +593,15 @@ export class AgentRuntime {
     // What the owner changed from the console rides along; it never starts a turn of its own.
     const notes = this.deps.store.ownerNotes(this.agentId);
     const told = notes.length > 0 ? `${notes.map((n) => n.body).join("\n")}\n\n${text}` : text;
-    const input = context ? `${context}\n\n${told}` : told;
+    // Hot-reload ROLE.md (and styleHint) changes into live or resumed sessions (crucial for harnesses
+    // like Antigravity that do not accept appendSystemPrompt on resume). Only inject ROLE.md so
+    // env-var changes do not re-dump the static CLI manual (which contains example `msg=m8f2a`).
+    const liveGuide = this.renderCurrentGuide(this.agent(), this.sessionEnvNames);
+    const guideUpdate =
+      this.deliveredGuideHash !== liveGuide.hash
+        ? `[mingle] Your ROLE.md or CLI instructions changed on disk (rev ${liveGuide.hash}). Follow these updated instructions from now on (they supersede earlier rules in this conversation):\n\n${liveGuide.role}`
+        : undefined;
+    const input = [context, guideUpdate, told].filter(Boolean).join("\n\n");
     let result: Awaited<ReturnType<HarnessSession["deliver"]>>;
     try {
       result = await session.deliver(input, inputId);
@@ -599,6 +613,10 @@ export class AgentRuntime {
       const error = new Error(`the harness refused the input (${result.reason ?? "no reason"})`);
       this.lose(batch, error);
       throw error;
+    }
+    if (guideUpdate) {
+      this.saveGuideHash(liveGuide.hash);
+      this.deps.log?.(`${this.agentId}: hot-reloaded updated ROLE.md (rev ${liveGuide.hash})`);
     }
     this.deps.store.deleteOwnerNotes(
       this.agentId,
@@ -890,17 +908,15 @@ export class AgentRuntime {
     const changed = this.sessionSignIn !== key;
     this.sessionSignIn = key;
     this.deps.onSession(key, changed);
-    const baseRole = readRole(this.deps.homeDir);
-    const { config: dingCfg, explicit: hasDingCfg } = this.deps.store.dingConfig(agent.id);
-    const styleHint = hasDingCfg ? dingCfg.outbound.styleHint.trim() : "";
-    const roleWithStyle = styleHint ? `${baseRole}\n\n${styleHint}`.trim() : baseRole;
+    const envNames = Object.keys(own);
+    const guide = this.renderCurrentGuide(agent, envNames);
     const session = await this.deps.harness.open(
       {
         harness: agent.harness,
         model: agent.model,
         cwd: this.deps.homeDir,
         resume: fresh ? null : agent.sessionId,
-        appendSystemPrompt: renderManual(agent.name, roleWithStyle, process.platform, Object.keys(own)),
+        appendSystemPrompt: guide.manual,
         // Mingle's own variables win over the agent's; agent variables win over global proxy defaults.
         env: { ...this.deps.baseEnv?.(), ...own, ...this.deps.env() },
       },
@@ -1006,16 +1022,57 @@ export class AgentRuntime {
     } else {
       this.deps.log?.(`${this.agentId}: session ${session.id} ${session.resumed ? "resumed" : "opened"}`);
     }
-    // A new conversation has seen nobody's note yet.
-    if (!session.resumed) this.introduced.clear();
-    // A new conversation has room again. A resumed one is still as full as it was.
-    if (!session.resumed) this.noRoom = undefined;
+    this.sessionEnvNames = envNames;
+    // A new conversation has seen nobody's note yet and already receives the latest guide.
+    if (!session.resumed) {
+      this.introduced.clear();
+      this.noRoom = undefined;
+      this.saveGuideHash(guide.hash);
+    } else {
+      // A resumed session keeps the guide it originally opened with; compare against the last delivered hash.
+      this.deliveredGuideHash = this.readSavedGuideHash();
+    }
     if (fresh) this.deps.store.replaceSession(this.agentId, session.id);
     else this.deps.store.setSessionId(this.agentId, session.id);
     this.session = session;
     // What the previous session queued is gone with it: nothing still waits on a turn there.
     this.queued.clear();
     return session;
+  }
+
+  private guideHashFile(): string {
+    return join(this.deps.homeDir, ".guide-hash");
+  }
+
+  private readSavedGuideHash(): string | null {
+    try {
+      const value = readFileSync(this.guideHashFile(), "utf8").trim();
+      return value || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveGuideHash(hash: string): void {
+    this.deliveredGuideHash = hash;
+    try {
+      writeFileSync(this.guideHashFile(), `${hash}\n`, "utf8");
+    } catch {
+      // Best-effort persistence: in-memory hash still prevents duplicate injections in this process.
+    }
+  }
+
+  private renderCurrentGuide(
+    agent: Agent,
+    envNames: readonly string[],
+  ): { manual: string; role: string; hash: string } {
+    const baseRole = readRole(this.deps.homeDir) ?? "";
+    const { config: dingCfg, explicit: hasDingCfg } = this.deps.store.dingConfig(agent.id);
+    const styleHint = hasDingCfg ? dingCfg.outbound.styleHint.trim() : "";
+    const role = styleHint ? `${baseRole}\n\n${styleHint}`.trim() : baseRole;
+    const manual = renderManual(agent.name, role, process.platform, envNames);
+    const hash = createHash("sha256").update(role).digest("hex").slice(0, 16);
+    return { manual, role, hash };
   }
 
   /**

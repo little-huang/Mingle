@@ -1933,3 +1933,79 @@ describe("contacts", () => {
     expect(alone).toMatchObject({ sender: null, senderIsOnlyOwner: true });
   });
 });
+
+describe("ROLE.md hot-reload", () => {
+  it("injects updated ROLE.md once on the next turn after an on-disk edit without restart", async () => {
+    current = await rig(async (t) => {
+      for (const id of messageIds(t.input))
+        await runCli(t.options.env as Record<string, string>, ["message", "reply", id], "ok");
+    });
+    const { channel, mingle, agentId, turns } = current;
+    const rolePath = join(mingle.homeDir(mingle.agent(agentId)), "ROLE.md");
+
+    // Turn 1: fresh session already has initial guide, so no hot-reload notice is prepended.
+    channel.receive({ text: "@Alex first ping" });
+    await until(() => channel.sent.length === 1 && mingle.agent(agentId).status === "idle");
+    expect(turns[0]?.input).not.toContain("ROLE.md or CLI instructions changed on disk");
+
+    // Edit ROLE.md live while the session stays open.
+    writeFileSync(rolePath, "Always verify all 4 red-team QA checks before delivery.\n", "utf8");
+
+    // Turn 2: sees the updated ROLE.md injected once.
+    channel.receive({ text: "@Alex second ping" });
+    await until(() => channel.sent.length === 2 && mingle.agent(agentId).status === "idle");
+    expect(turns[1]?.input).toContain("ROLE.md or CLI instructions changed on disk");
+    expect(turns[1]?.input).toContain("Always verify all 4 red-team QA checks before delivery.");
+
+    // Turn 3: no further edit -> no duplicate guide injection.
+    channel.receive({ text: "@Alex third ping" });
+    await until(() => channel.sent.length === 3 && mingle.agent(agentId).status === "idle");
+    expect(turns[2]?.input).not.toContain("ROLE.md or CLI instructions changed on disk");
+  });
+
+  it("hot-reloads updated ROLE.md into a resumed session whose persisted guide hash is stale", async () => {
+    let resumeCount = 0;
+    current = await rig(
+      async (t) => {
+        for (const id of messageIds(t.input))
+          await runCli(t.options.env as Record<string, string>, ["message", "reply", id], "ok");
+      },
+      {
+        wrap: (base) => ({
+          ...base,
+          async open(opts, events) {
+            const session = await base.open(opts, events);
+            if (opts.resume) {
+              resumeCount++;
+              return { ...session, resumed: true };
+            }
+            return session;
+          },
+        }),
+      },
+    );
+    const { channel, mingle, agentId, turns } = current;
+    const homeDir = mingle.homeDir(mingle.agent(agentId));
+
+    // Turn 1 opens a fresh session and saves .guide-hash.
+    channel.receive({ text: "@Alex before restart" });
+    await until(() => channel.sent.length === 1 && mingle.agent(agentId).status === "idle");
+
+    // Pause (closes live session handle while keeping session_id), edit ROLE.md, then resume.
+    await mingle.pauseAgent(agentId);
+    writeFileSync(join(homeDir, "ROLE.md"), "Resumed session must pick up new red-team rule.\n", "utf8");
+    await mingle.resumeAgent(agentId);
+
+    // Next turn resumes the old session id and hot-reloads the new ROLE.md once.
+    channel.receive({ text: "@Alex after resume" });
+    await until(() => channel.sent.length === 2 && mingle.agent(agentId).status === "idle");
+    expect(resumeCount).toBeGreaterThanOrEqual(1);
+    expect(turns[1]?.input).toContain("ROLE.md or CLI instructions changed on disk");
+    expect(turns[1]?.input).toContain("Resumed session must pick up new red-team rule.");
+
+    // Subsequent turn does not repeat it.
+    channel.receive({ text: "@Alex steady state" });
+    await until(() => channel.sent.length === 3 && mingle.agent(agentId).status === "idle");
+    expect(turns[2]?.input).not.toContain("ROLE.md or CLI instructions changed on disk");
+  });
+});
