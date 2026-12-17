@@ -679,7 +679,12 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
           await emotion(platformMessageId, state === "processing" ? "reply" : "recall").catch(() => {});
         },
 
-        async startLive(chat: ChatRef, live: LiveOptions): Promise<LiveReply> {
+        async startLive(chat: ChatRef, live: LiveOptions): Promise<LiveReply | undefined> {
+          // Group chats skip AI streaming cards because DingTalk renders card <a atId> mentions as
+          // non-clickable plain blue text without real notifications. Returning undefined keeps the
+          // native "🤔思考中" reaction while routing the final answer through real @-mention delivery
+          // with zero "已回复，见下方消息。" placeholder noise.
+          if (chat.kind !== "dm") return undefined;
           const outTrackId = `mingle_${randomUUID()}`;
           const origin = origins.get(live.replyTo);
           const atUserIds = chat.kind !== "dm" && origin?.staffId ? { [origin.staffId]: origin.nick ?? "" } : undefined;

@@ -362,23 +362,32 @@ describe("dingtalk connection", () => {
       emotionName: "🤔思考中",
     });
 
-    const live = await connection.startLive?.(
+    // Group chats skip AI progress cards (relying on the native 🤔思考中 reaction + real @-mention send).
+    const groupLive = await connection.startLive?.(
       { platformId: "cid1", kind: "group" },
       { replyTo: "msg1", initial: "**正在思考** · 0 秒" },
     );
-    await live?.update("**正在处理** · 2 秒");
-    expect(await live?.finish("答案")).toMatchObject({ kind: "sent" });
+    expect(groupLive).toBeUndefined();
+    expect(http.calls.find((c) => c.path === "/v1.0/card/instances/createAndDeliver")).toBeUndefined();
+
+    // Direct messages keep AI streaming cards.
+    const dmLive = await connection.startLive?.(
+      { platformId: "staff1", kind: "dm" },
+      { replyTo: "msg1", initial: "**正在思考** · 0 秒" },
+    );
+    await dmLive?.update("**正在处理** · 2 秒");
+    expect(await dmLive?.finish("答案")).toMatchObject({ kind: "sent" });
     const created = http.calls.find((c) => c.path === "/v1.0/card/instances/createAndDeliver")?.body;
     expect(created).toMatchObject({
-      openSpaceId: "dtv1.card//IM_GROUP.cid1",
-      imGroupOpenDeliverModel: { atUserIds: { staff1: "张三" } },
+      openSpaceId: "dtv1.card//IM_ROBOT.staff1",
+      imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode: "ding1" },
     });
     const streamed = http.calls
       .filter((c) => c.path === "/v1.0/card/streaming")
       .map((c) => [c.body.content, c.body.isFinalize]);
     expect(streamed).toEqual([
       ["**正在处理** · 2 秒", false],
-      ['<a atId="staff1">张三</a> 答案', true],
+      ["答案", true],
     ]);
 
     await connection.send({ chat: { platformId: "staff1", kind: "dm" }, text: "私聊消息" });
@@ -534,14 +543,8 @@ describe("dingtalk connection", () => {
     expect(http.calls.filter((c) => c.path === "/v1.0/robot/groupMessages/send")).toHaveLength(2);
     expect(http.calls.filter((c) => c.path === "/v1.0/robot/oToMessages/batchSend")).toHaveLength(1);
 
-    // A live card only @-mentions the asker; anyone else named in the answer is reported as plain.
-    const live = await connection.startLive?.(group, { replyTo: "msg1", initial: "…" });
-    expect(await live?.finish("@张三 好的", [{ id: "staff1", name: "张三" }])).toEqual({
-      kind: "sent",
-      platformId: expect.any(String),
-    });
-    const live2 = await connection.startLive?.(group, { replyTo: "msg1", initial: "…" });
-    expect(await live2?.finish("问问 @李四", mentions)).toMatchObject({ degraded: ["mentions_plain"] });
+    // Group chats intentionally skip AI cards so all group @-mentions go through real SessionWebhook delivery.
+    expect(await connection.startLive?.(group, { replyTo: "msg1", initial: "…" })).toBeUndefined();
     await connection.close();
   });
 

@@ -336,9 +336,12 @@ export class LiveReplies {
           this.log(`live reply could not start: ${(error as Error).message}`);
           return undefined;
         });
-      // Keep the elapsed time moving even while nothing else happens.
-      entry.tick = setInterval(() => this.schedule(entry), TICK_MS);
-      entry.tick.unref?.();
+      // Keep the elapsed time moving only when a live card actually opened.
+      void started.then((live) => {
+        if (!live || entry.closed) return;
+        entry.tick = setInterval(() => this.schedule(entry), TICK_MS);
+        entry.tick.unref?.();
+      });
       return started;
     };
     const gate = input.chatId ? this.canEmit(input.agentId, input.chatId) : true;

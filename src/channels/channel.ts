@@ -434,9 +434,9 @@ export interface ChannelConnection {
   react(chat: ChatRef, platformMessageId: string, state: ReactionState): Promise<void>;
   /**
    * Open a reply that can be rewritten in place (a streaming card, or a message edited
-   * as progress comes in). Absent where the platform cannot edit what it sent.
+   * as progress comes in). Absent or returning `undefined` when the platform/chat does not use one.
    */
-  startLive?(chat: ChatRef, options: LiveOptions): Promise<LiveReply>;
+  startLive?(chat: ChatRef, options: LiveOptions): Promise<LiveReply | undefined>;
   /** Best effort; never throws. */
   setTyping(chat: ChatRef, typing: boolean): Promise<void>;
 
