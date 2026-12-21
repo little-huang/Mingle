@@ -1,11 +1,13 @@
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Runtime, Session } from "@botiverse/oar";
 import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { Lines, MAX_LINES } from "../src/core/lines.ts";
 import { renderManual } from "../src/core/manual.ts";
-import { type Harness, type HarnessEvents, oarHarness } from "../src/harness/harness.ts";
+import { type Harness, type HarnessEvents, type OpenOptions, oarHarness } from "../src/harness/harness.ts";
+import { Store } from "../src/store/store.ts";
 import { messageIds, type Rig, rig, runCli, runCliNode, until } from "./helpers.ts";
 
 /** Several things at once (docs/spec.md 4.13): lines beside the main session. */
@@ -909,5 +911,214 @@ describe("lines", () => {
       `${follow.platformId}:processing`,
       `${follow.platformId}:done`,
     ]);
+  });
+
+  it("launches a line on an overridden --harness without leaking agent.model, persists it, survives resume, and prints [codex]", async () => {
+    const opens: { harness: string; model: string | null; resume: string | null; isLine: boolean }[] = [];
+    let runOutput = "";
+    let taskId = "";
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) {
+          if (t.input.includes("[task=")) {
+            taskId = taskOf(t.input);
+            await runCli(env(t), ["message", "reply", fromOf(t.input)], "First pass done.");
+          } else {
+            const id = messageIds(t.input)[0] as string;
+            await runCli(env(t), ["message", "reply", id], "Resume pass done.");
+          }
+          return;
+        }
+        for (const id of messageIds(t.input)) {
+          const res = await runCli(
+            env(t),
+            ["task", "run", "Refactor API", "--from", id, "--harness", "codex"],
+            "Split routes cleanly.",
+          );
+          expect(res.code).toBe(0);
+          runOutput = res.stdout;
+          await runCli(env(t), ["message", "reply", id], "On it.");
+        }
+      },
+      {
+        harness: "scripted",
+        model: "main-model",
+        wrap: (base) => ({
+          ...base,
+          available: async () => [
+            ...(await base.available()).filter((h) => h.id !== "codex"),
+            { id: "codex", name: "Codex" },
+          ],
+          open: (options: OpenOptions, events: HarnessEvents) => {
+            opens.push({
+              harness: options.harness,
+              model: options.model ?? null,
+              resume: options.resume ?? null,
+              isLine: /[\\/]lines[\\/]/.test(options.cwd),
+            });
+            return base.open(options, events);
+          },
+        }),
+      },
+    );
+    const { mingle, channel, agentId } = current;
+
+    channel.receive({ text: "@Alex Refactor the API" });
+    await until(() => taskId && channel.sent.some((m) => m.text === "First pass done."));
+    await until(() => mingle.store.task(agentId, taskId)?.lineState === "idle");
+
+    expect(runOutput).toContain(`started ${taskId} [codex]: Refactor API`);
+    const frontOpen = opens.find((o) => !o.isLine);
+    expect(frontOpen).toMatchObject({ harness: "scripted", model: "main-model" });
+    const lineOpens = opens.filter((o) => o.isLine);
+    expect(lineOpens).toHaveLength(1);
+    expect(lineOpens[0]).toEqual({ harness: "codex", model: null, resume: null, isLine: true });
+
+    const stored = mingle.store.task(agentId, taskId);
+    expect(stored?.lineHarness).toBe("codex");
+    expect(stored?.lineModel).toBeUndefined();
+    expect(stored?.sessionId).toBeTruthy();
+
+    // Follow-up resumes the same line on codex with model still null.
+    const firstReply = channel.sent.find((m) => m.text === "First pass done.");
+    channel.receive({ text: "Also handle edge case", replyTo: firstReply?.platformId as string });
+    await until(() => channel.sent.some((m) => m.text === "Resume pass done."));
+    const resumedOpens = opens.filter((o) => o.isLine);
+    expect(resumedOpens).toHaveLength(2);
+    expect(resumedOpens[1]).toEqual({
+      harness: "codex",
+      model: null,
+      resume: stored?.sessionId as string,
+      isLine: true,
+    });
+  });
+
+  it("passes an explicit --model override when launching a line", async () => {
+    const lineOpens: { harness: string; model: string | null }[] = [];
+    let taskId = "";
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) {
+          taskId = taskOf(t.input);
+          await runCli(env(t), ["message", "reply", fromOf(t.input)], "Audit done.");
+          return;
+        }
+        for (const id of messageIds(t.input)) {
+          const res = await runCli(
+            env(t),
+            ["task", "run", "Deep audit", "--from", id, "--harness", "codex", "--model", "gpt-6.3-astra"],
+            "Check security.",
+          );
+          expect(res.code).toBe(0);
+        }
+      },
+      {
+        harness: "scripted",
+        model: "main-model",
+        wrap: (base) => ({
+          ...base,
+          available: async () => [
+            ...(await base.available()).filter((h) => h.id !== "codex"),
+            { id: "codex", name: "Codex" },
+          ],
+          open: (options: OpenOptions, events: HarnessEvents) => {
+            if (/[\\/]lines[\\/]/.test(options.cwd)) {
+              lineOpens.push({ harness: options.harness, model: options.model ?? null });
+            }
+            return base.open(options, events);
+          },
+        }),
+      },
+    );
+    const { mingle, channel, agentId } = current;
+
+    channel.receive({ text: "@Alex run a deep audit" });
+    await until(() => taskId && channel.sent.some((m) => m.text === "Audit done."));
+
+    expect(lineOpens).toEqual([{ harness: "codex", model: "gpt-6.3-astra" }]);
+    const stored = mingle.store.task(agentId, taskId);
+    expect(stored?.lineHarness).toBe("codex");
+    expect(stored?.lineModel).toBe("gpt-6.3-astra");
+  });
+
+  it("rejects an unavailable --harness with harness_unavailable without creating a task", async () => {
+    let result: { code: number; stdout: string; stderr: string } | undefined;
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) return;
+        for (const id of messageIds(t.input)) {
+          result = await runCli(
+            env(t),
+            ["task", "run", "Invalid harness job", "--from", id, "--harness", "unknown-harness"],
+            "Try running.",
+          );
+        }
+      },
+      {
+        wrap: (base) => ({
+          ...base,
+          available: async () => [{ id: "scripted", name: "scripted" }],
+        }),
+      },
+    );
+    const { mingle, channel, agentId } = current;
+
+    channel.receive({ text: "@Alex run on unknown harness" });
+    const res = await until(() => result);
+
+    expect(res.code).not.toBe(0);
+    expect(res.stderr + res.stdout).toContain("harness_unavailable");
+    expect(mingle.store.tasks(agentId, true)).toHaveLength(0);
+  });
+
+  it("retains line_harness / line_model across Store re-opens without bumping PRAGMA user_version", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mingle-store-reopen-"));
+    try {
+      const dbPath = join(dir, "mingle.db");
+      const store1 = new Store(dbPath);
+      const version1 = Number(
+        (store1.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+      );
+      expect(version1).toBeGreaterThanOrEqual(41);
+      const agent = store1.createAgent({ name: "Alex", slug: "alex", harness: "antigravity", model: "gemini-pro" });
+      const conn = store1.createConnection({ agentId: agent.id, platform: "telegram", secretRef: "s1" });
+      const chat = store1.upsertChat({ connectionId: conn.id, platformId: "-100", kind: "group", name: "Team" });
+      const msg = store1.insertInbound({
+        chatId: chat.id,
+        platformId: "p1",
+        senderId: "u1",
+        senderName: "Alice",
+        body: "Run audit",
+        attachments: [],
+        replyTo: null,
+        triggers: true,
+        createdAt: Date.now(),
+      });
+      expect(msg).toBeDefined();
+      const created = store1.createLineTask({
+        agentId: agent.id,
+        title: "Persist override",
+        fromMessage: msg?.id as string,
+        fromChat: chat.id,
+        brief: "Check persistence.",
+        lineHarness: "codex",
+        lineModel: "gpt-6.3-astra",
+      });
+      expect(created.lineHarness).toBe("codex");
+      expect(created.lineModel).toBe("gpt-6.3-astra");
+      store1.close();
+
+      const store2 = new Store(dbPath);
+      const version2 = Number(
+        (store2.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+      );
+      expect(version2).toBe(version1);
+      const reloaded = store2.task(agent.id, created.id);
+      expect(reloaded?.lineHarness).toBe("codex");
+      expect(reloaded?.lineModel).toBe("gpt-6.3-astra");
+      store2.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -512,15 +512,26 @@ async function agentCommand(group: string, action: string | undefined, args: str
       return true;
     }
     case "task run": {
-      const usage = 'usage: mingle task run "title" --from <message-id>, the brief on standard input';
+      const usage =
+        'usage: mingle task run "title" --from <message-id> [--harness <id>] [--model <m>], the brief on standard input';
       const title = need(args.join(" "), "title_required", usage);
       const from = need(flags.from, "from_required", usage);
       const brief = need((await readStdin()).trim(), "brief_required", usage);
-      const task = await call()<{ id: string; title: string; lineState: string; thread?: string }>(
-        "POST",
-        "/v1/agent/tasks/run",
-        { title, from, brief },
-      );
+      const harness = flags.harness?.trim() || undefined;
+      const model = flags.model?.trim() || undefined;
+      const task = await call()<{
+        id: string;
+        title: string;
+        lineState: string;
+        lineHarness?: string | null;
+        thread?: string;
+      }>("POST", "/v1/agent/tasks/run", {
+        title,
+        from,
+        brief,
+        ...(harness ? { harness } : {}),
+        ...(model ? { model } : {}),
+      });
       // Where people follow the work: a thread under the message where the chat app has them.
       const where =
         task.thread === "opens"
@@ -528,10 +539,11 @@ async function agentCommand(group: string, action: string | undefined, args: str
           : task.thread === "existing"
             ? "\nThe work goes on in the thread the message is in."
             : "";
+      const tag = task.lineHarness ? ` [${task.lineHarness}]` : "";
       print(task, () =>
         task.lineState === "queued"
-          ? `started ${task.id}: ${task.title} (waiting for a free line; it starts by itself)${where}`
-          : `started ${task.id}: ${task.title}; it answers under ${from} itself${where}`,
+          ? `started ${task.id}${tag}: ${task.title} (waiting for a free line; it starts by itself)${where}`
+          : `started ${task.id}${tag}: ${task.title}; it answers under ${from} itself${where}`,
       );
       return true;
     }

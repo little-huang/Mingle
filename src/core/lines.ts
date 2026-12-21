@@ -336,9 +336,12 @@ export class Lines {
     const dir = this.deps.dir(agent, task);
     mkdirSync(dir, { recursive: true });
     const own = (await this.deps.agentEnv(agent.id)) ?? {};
+    const effectiveHarness = task.lineHarness ?? agent.harness;
+    const effectiveModel =
+      task.lineModel != null ? task.lineModel : effectiveHarness === agent.harness ? agent.model : null;
     const options = {
-      harness: agent.harness,
-      model: agent.model,
+      harness: effectiveHarness,
+      model: effectiveModel,
       cwd: dir,
       appendSystemPrompt: this.deps.manual(agent, task),
       env: { ...this.deps.baseEnv?.(), ...own, ...this.deps.env(agent, task) },

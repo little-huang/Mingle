@@ -261,6 +261,10 @@ export interface Task {
   fromChat: string | null;
   /** A task the agent works on in a line of its own (docs/spec.md 4.13). */
   lineState: LineState | null;
+  /** Optional per-line harness override; when unset, the line uses the agent's harness. */
+  lineHarness?: string | null;
+  /** Optional per-line model override; when unset, uses agent.model only if harness matches agent.harness. */
+  lineModel?: string | null;
   sessionId: string | null;
   brief: string | null;
   /** What the line reported when it finished. */
@@ -324,7 +328,15 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     const from = this.migrate();
+    this.ensureLineOverrideColumns();
     if (from < 6) this.backfillContacts();
+  }
+
+  /** Idempotent per-line override columns added without colliding with upstream migrations. */
+  private ensureLineOverrideColumns(): void {
+    const columns = new Set((this.db.prepare("PRAGMA table_info(tasks)").all() as Row[]).map((r) => String(r.name)));
+    if (!columns.has("line_harness")) this.db.exec("ALTER TABLE tasks ADD COLUMN line_harness TEXT");
+    if (!columns.has("line_model")) this.db.exec("ALTER TABLE tasks ADD COLUMN line_model TEXT");
   }
 
   /** Reuse compiled SQLite statements across hot console polling queries. */
@@ -1789,17 +1801,19 @@ export class Store {
   createLineTask(input: {
     agentId: string;
     title: string;
-    fromMessage: string;
-    fromChat: string;
+    fromMessage: string | null;
+    fromChat: string | null;
     brief: string;
     /** The thread the work happens in from the start: the message was already in one. */
     threadChat?: string | null;
+    lineHarness?: string | null;
+    lineModel?: string | null;
   }): Task {
     const id = this.mint("tasks", "t", 3);
     const t = this.now();
     this.db
       .prepare(
-        "INSERT INTO tasks (id, agent_id, title, status, from_message, from_chat, line_state, brief, thread_chat, created_at, updated_at) VALUES (?, ?, ?, 'in_progress', ?, ?, 'queued', ?, ?, ?, ?)",
+        "INSERT INTO tasks (id, agent_id, title, status, from_message, from_chat, line_state, line_harness, line_model, brief, thread_chat, created_at, updated_at) VALUES (?, ?, ?, 'in_progress', ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -1807,6 +1821,8 @@ export class Store {
         input.title,
         input.fromMessage,
         input.fromChat,
+        input.lineHarness ?? null,
+        input.lineModel ?? null,
         input.brief,
         input.threadChat ?? null,
         t,
@@ -2816,6 +2832,8 @@ function toTask(r: Row): Task {
     fromMessage: str(r.from_message),
     fromChat: str(r.from_chat),
     lineState: (str(r.line_state) as LineState | null) ?? null,
+    ...(r.line_harness ? { lineHarness: String(r.line_harness) } : {}),
+    ...(r.line_model ? { lineModel: String(r.line_model) } : {}),
     sessionId: str(r.session_id),
     brief: str(r.brief),
     summary: str(r.summary),

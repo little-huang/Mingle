@@ -60,6 +60,15 @@ export function createApi(mingle: Mingle): Hono<Env> {
   const { store } = mingle;
   /** The chat apps the owner added: the private chat is built in, not one of them (docs/spec.md 6.9). */
   const chatApps = (agentId: string) => store.connections(agentId).filter((n) => !mingle.isBuiltin(n));
+  /** The installed harness, or the reason it cannot serve an agent. */
+  const requireHarness = async (id: string) => {
+    const listed = (list: readonly HarnessInfo[]) => list.find((h) => h.id === id);
+    // The list is cached; look again before refusing, in case it was just installed or updated.
+    let found = listed(await mingle.availableHarnesses());
+    if (!found || found.disabled) found = listed(await mingle.availableHarnesses(true));
+    if (!found) throw new MingleError("harness_unavailable", `${id} is not installed here`);
+    if (found.disabled) throw new MingleError(found.disabled.code, found.disabled.reason);
+  };
 
   app.onError((error, c) => {
     if (error instanceof MingleError) {
@@ -473,7 +482,13 @@ export function createApi(mingle: Mingle): Hono<Env> {
   app.post("/v1/agent/tasks/run", async (c) => {
     const agent = c.get("agent");
     refuseIfStopped(agent);
-    const body = await c.req.json<{ title?: string; from?: string; brief?: string }>();
+    const body = await c.req.json<{
+      title?: string;
+      from?: string;
+      brief?: string;
+      harness?: string;
+      model?: string;
+    }>();
     if (!body.title?.trim())
       throw new MingleError(
         "title_required",
@@ -483,7 +498,16 @@ export function createApi(mingle: Mingle): Hono<Env> {
       throw new MingleError("from_required", "pass --from <message-id>: the message the work is for, where it answers");
     if (!body.brief?.trim())
       throw new MingleError("brief_required", "pass the brief on standard input: what to do, and what done looks like");
-    const task = mingle.runTask(agent.id, { title: body.title.trim(), from: body.from, brief: body.brief.trim() });
+    const harness = body.harness?.trim() || undefined;
+    const model = body.model?.trim() || undefined;
+    if (harness) await requireHarness(harness);
+    const task = mingle.runTask(agent.id, {
+      title: body.title.trim(),
+      from: body.from,
+      brief: body.brief.trim(),
+      ...(harness ? { harness } : {}),
+      ...(model ? { model } : {}),
+    });
     // Whether the acknowledgement opens a thread for the work, so the main session can say where to follow it.
     return c.json({ ...task, thread: task.threadChat ? "existing" : mingle.canOpenThread(task) ? "opens" : "none" });
   });
@@ -1498,16 +1522,6 @@ export function createApi(mingle: Mingle): Hono<Env> {
     execFile(opener, [mingle.homeDir(agent)], () => {});
     return c.json({ ok: true });
   });
-
-  /** The installed harness, or the reason it cannot serve an agent. */
-  const requireHarness = async (id: string) => {
-    const listed = (list: readonly HarnessInfo[]) => list.find((h) => h.id === id);
-    // The list is cached; look again before refusing, in case it was just installed or updated.
-    let found = listed(await mingle.availableHarnesses());
-    if (!found || found.disabled) found = listed(await mingle.availableHarnesses(true));
-    if (!found) throw new MingleError("harness_unavailable", `${id} is not installed here`);
-    if (found.disabled) throw new MingleError(found.disabled.code, found.disabled.reason);
-  };
 
   app.put("/v1/admin/agents/order", async (c) => {
     const body = await c.req.json<{ ids?: unknown }>().catch(() => null);

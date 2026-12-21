@@ -423,7 +423,9 @@ export class Mingle {
           agent.name,
           readRole(this.homeDir(agent)),
           process.platform,
-          options.harness.acceptsEnv?.(agent.harness) === false ? [] : this.store.envNames(agent.id).map((v) => v.name),
+          options.harness.acceptsEnv?.(task.lineHarness ?? agent.harness) === false
+            ? []
+            : this.store.envNames(agent.id).map((v) => v.name),
           { taskId: task.id, title: task.title, home: this.homeDir(agent) },
         ),
       env: (agent, task) => ({
@@ -3293,7 +3295,10 @@ export class Mingle {
   }
 
   /** The agent starts a line for work that takes a while (docs/spec.md 4.13). */
-  runTask(agentId: string, input: { title: string; from: string; brief: string }): Task {
+  runTask(
+    agentId: string,
+    input: { title: string; from: string; brief: string; harness?: string | null; model?: string | null },
+  ): Task {
     const message = this.store.agentMessage(agentId, input.from);
     if (!message) throw notFound("message", input.from);
     // One message, one line: a second would answer the same person beside the first, as the same agent.
@@ -3313,8 +3318,12 @@ export class Mingle {
       fromChat: message.chatId,
       brief: input.brief,
       threadChat: chat?.kind === "thread" ? chat.id : null,
+      lineHarness: input.harness ?? null,
+      lineModel: input.model ?? null,
     });
-    this.log(`${this.store.agent(agentId)?.name ?? agentId}: line ${task.id} for ${message.id}`);
+    this.log(
+      `${this.store.agent(agentId)?.name ?? agentId}: line ${task.id}${task.lineHarness ? ` [${task.lineHarness}]` : ""} for ${message.id}`,
+    );
     this.lines.start(task);
     return this.store.task(agentId, task.id) as Task;
   }
