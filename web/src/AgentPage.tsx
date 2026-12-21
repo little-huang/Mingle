@@ -1706,7 +1706,7 @@ function Brain({
         </GroupRow>
         {current && !current.disabled ? (
           <GroupRow>
-            <span className="min-w-0 flex-1">{t("create.model")}</span>
+            <span className="min-w-0 flex-1">{agent.harness === "orca" ? t("create.orcaBot") : t("create.model")}</span>
             <ModelPicker
               inline
               harness={agent.harness}

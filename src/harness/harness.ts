@@ -23,6 +23,7 @@ import {
   userShellEnvironment,
 } from "@botiverse/oar";
 import { MingleError } from "../core/errors.ts";
+import { orcaHarness } from "./orca.ts";
 
 export interface HarnessInfo {
   readonly id: string;
@@ -302,6 +303,7 @@ const ORDER = [
   "dsh",
   "pi",
   "antigravity",
+  "orca",
   "devin",
   "factory",
 ];
@@ -485,7 +487,10 @@ function inlineEnvNote(env: Readonly<Record<string, string>>): string {
   ].join("\n");
 }
 
-export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { vendorDir?: string } = {}): Harness {
+export function oarHarness(
+  source: RuntimeSource = defaultRuntimes,
+  options: { vendorDir?: string; orca?: Harness | false } = {},
+): Harness {
   /**
    * Where each harness was last found. A probe can miss a harness that is there: its readiness
    * check (`codebuddy --help`) or the npm lookup behind it runs out of time while every harness
@@ -525,11 +530,17 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
   }
 
   const cursor = options.vendorDir ? cursorRuntime(options.vendorDir) : undefined;
+  const orca =
+    options.orca === false ? undefined : (options.orca ?? (source === defaultRuntimes ? orcaHarness() : undefined));
   const lookup = (id: string): Runtime => (id === "cursor" && cursor ? cursor : source.require(id));
   const ids = () => {
-    const known = new Set([...(source.list?.() ?? []).map((r) => r.id), ...(cursor ? ["cursor"] : [])]);
+    const known = new Set([
+      ...(source.list?.() ?? []).map((r) => r.id),
+      ...(cursor ? ["cursor"] : []),
+      ...(orca ? ["orca"] : []),
+    ]);
     return [
-      ...ORDER.filter((id) => known.has(id) || (id !== "cursor" && safeRequire(id))),
+      ...ORDER.filter((id) => known.has(id) || (id !== "cursor" && id !== "orca" && safeRequire(id))),
       ...[...known].filter((id) => !ORDER.includes(id)),
     ];
   };
@@ -566,6 +577,10 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
   const look = (): Promise<HarnessStatus[]> =>
     Promise.all(
       ids().map(async (id): Promise<HarnessStatus> => {
+        if (id === "orca" && orca) {
+          const rows = (await orca.catalog?.().catch(() => [])) ?? [];
+          if (rows[0]) return rows[0];
+        }
         const runtime = lookup(id);
         const found = await probe(runtime).catch(() => undefined);
         const available = found?.kind === "available" ? found : undefined;
@@ -598,6 +613,7 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
     },
 
     async signInState(id) {
+      if (id === "orca" && orca?.signInState) return orca.signInState(id);
       const runtime = lookup(id);
       if (!runtime.authStatus) return { kind: "unknown" };
       const status = await runtime
@@ -639,6 +655,7 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
     },
 
     async installPlan(id) {
+      if (id === "orca" && orca?.installPlan) return orca.installPlan(id);
       const runtime = lookup(id);
       if (!runtime.installPlan) return { kind: "unsupported", detail: "no installer" };
       const plan = await runtime.installPlan(
@@ -733,6 +750,7 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
     },
 
     acceptsEnv(id) {
+      if (id === "orca" && orca?.acceptsEnv) return orca.acceptsEnv(id);
       try {
         return !refusesEnv(lookup(id));
       } catch {
@@ -741,6 +759,7 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
     },
 
     name(id) {
+      if (id === "orca" && orca?.name) return orca.name(id);
       try {
         return lookup(id).brand?.name ?? id;
       } catch {
@@ -749,6 +768,7 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
     },
 
     async models(id) {
+      if (id === "orca" && orca?.models) return orca.models(id);
       const runtime = lookup(id);
       const install = await installation(runtime);
       if (!runtime.listModels) return { kind: "unsupported" };
@@ -767,6 +787,7 @@ export function oarHarness(source: RuntimeSource = defaultRuntimes, options: { v
     },
 
     async open(options, events) {
+      if (options.harness === "orca" && orca) return orca.open(options, events);
       const runtime = lookup(options.harness);
       const install = await installation(runtime);
       // Some harnesses take no appended system prompt (DeepSeek Harness, CodeBuddy, Cursor, Devin,
