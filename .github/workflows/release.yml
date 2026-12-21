@@ -45,11 +45,11 @@ jobs:
           linux='{"name":"Linux","os":"ubuntu-latest","platform":"linux/amd64,linux/arm64"}'
           prerelease=false
           case "$version" in *-*) prerelease=true ;; esac
-          if [ -n "$tag" ] && [ "$prerelease" = true ]; then rows="[$mac_arm,$mac_intel]"; else rows="[$mac_arm,$mac_intel,$win,$linux]"; fi
+          if [ -n "$tag" ] && [ "$prerelease" = true ]; then rows="[$mac_arm,$mac_intel,$win]"; else rows="[$mac_arm,$mac_intel,$win,$linux]"; fi
           smoke_mac='{"name":"macOS","os":"macos-latest","artifact":"mingle-macOS-arm64","glob":"*.dmg","arch":"arm64"}'
           smoke_win='{"name":"Windows","os":"windows-latest","artifact":"mingle-Windows","glob":"*.exe","arch":"amd64"}'
           smoke_linux='{"name":"Linux","os":"ubuntu-latest","artifact":"mingle-Linux","glob":"*.tar.gz","arch":"amd64"}'
-          if [ -n "$tag" ] && [ "$prerelease" = true ]; then smoke_rows="[$smoke_mac]"; else smoke_rows="[$smoke_mac,$smoke_win,$smoke_linux]"; fi
+          if [ -n "$tag" ] && [ "$prerelease" = true ]; then smoke_rows="[$smoke_mac,$smoke_win]"; else smoke_rows="[$smoke_mac,$smoke_win,$smoke_linux]"; fi
           {
             echo "matrix={\"include\":$rows}"
             echo "smoke_matrix={\"include\":$smoke_rows}"

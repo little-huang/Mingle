@@ -5,7 +5,11 @@ Releases are cut as described in [docs/releasing.md](docs/releasing.md).
 
 ## 0.4.24
 
-- When an agent's main conversation is idle but background tasks are still running or queued, the console sidebar, page header, desktop menu and `mingle` CLI now show the working indicator with the running and queued count, instead of a misleading "Idle". Paused, offline and unreachable agents no longer show stale counts.
+- **Mingle Ding 首个全平台正式公证版**（macOS Apple Silicon / Intel Apple 公证版 `.dmg` + Windows x64 / ARM64 `.exe` + Linux，内置每 6 小时自动检查与 `.delta` 增量更新）。
+- **钉钉个人号（DWS）与机器人双模式**：支持界面一键安装 `dws` CLI 与扫码登录，内置每 10 分钟长连接假死自检（优雅 `SIGTERM` 重连）；机器人模式支持单实例重连 + `*.dingtalk.com` 自动绕代理、群聊免 AI 进度卡片（保留 `🤔思考中` 表情，零「已回复，见下方消息。」占位刷屏）、原生灰色引用气泡 + `replyTo` 自动可点击真名 `@`，以及图片内嵌 Markdown 与 MP4 视频内嵌播放。
+- **开箱即用自动化与安全护栏**：内置 50 条并发任务线（支持 `task run --harness / --model` 按线分流引擎与模型）、子任务收尾与卡住自动看门狗、1 人多事项回复监听（对方群里未 `@` 也实时直醒 + 工作时段 `09:00–12:00 / 13:00–18:00` 温和催问 + 全部完结自动归档）、钉钉 AI 听记与待办只读巡检、`ROLE.md` / 回复风格热加载，以及全局禁发黑名单（含群成员连坐保护与 fail-closed）、草稿审批箱、外发禁用词、假 `@` 拦截和脱敏规则导入导出。
+- **内置岗位模板**：预置研发、产品、交付/实施、客服/运营四套角色模板与 5 分钟中文上手文档。
+- **同步上游 Mingle v0.4.24**：主会话空闲但后台子任务仍在运行/排队时，侧边栏、页头、桌面托盘和 CLI 直接展示运行与排队计数，不再误显示「空闲」。
 
 ## 0.4.23
 

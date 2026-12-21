@@ -1017,10 +1017,10 @@ describe.skipIf(process.platform === "win32")("release workflow plan", () => {
     expect(out.smoke).toContain("mingle-macOS-arm64");
   });
 
-  it("builds only the two macOS legs for a tagged prerelease", async () => {
+  it("builds macOS and Windows legs for a tagged prerelease", async () => {
     const out = await plan("9.8.7-beta.1", "refs/tags/v9.8.7-beta.1", "v9.8.7-beta.1");
-    expect(out.platforms).toEqual(["darwin/arm64", "darwin/amd64"]);
-    expect(out.smoke).toEqual(["mingle-macOS-arm64"]);
+    expect(out.platforms).toEqual(["darwin/arm64", "darwin/amd64", "windows/amd64,windows/arm64"]);
+    expect(out.smoke).toEqual(["mingle-macOS-arm64", "mingle-Windows"]);
   });
 
   it("builds every platform for manual runs, stable or beta", async () => {

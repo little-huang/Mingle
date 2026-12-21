@@ -300,7 +300,12 @@ export async function verifyArtifacts(release: Release, directory: string, publi
       throw new Error(`Invalid update signature: ${manifestName}`);
   };
 
-  for (const target of releaseTargets(release.prerelease)) {
+  const manifestTargets = new Set(releaseTargets(release.prerelease));
+  for (const asset of release.assets) {
+    const m = /^update-([A-Za-z0-9._-]+)\.json$/.exec(asset.name);
+    if (m?.[1]) manifestTargets.add(m[1]);
+  }
+  for (const target of manifestTargets) {
     const name = `update-${target}.json`;
     const manifest = parseManifest(await readFile(join(directory, name), "utf8"), name);
     if (manifest.version !== version)
@@ -341,6 +346,7 @@ export async function verifyArtifacts(release: Release, directory: string, publi
 export async function assembleArtifacts(tag: string, input: string, output: string): Promise<void> {
   const version = releaseVersion(tag);
   const required = new Set(requiredAssets(version, version.includes("-")));
+  const allowed = new Set(requiredAssets(version, false));
   const files = new Map<string, { path: string; digest: string }>();
   const sums = new Map<string, string>();
   let fragments = 0;
@@ -370,7 +376,7 @@ export async function assembleArtifacts(tag: string, input: string, output: stri
         }
         continue;
       }
-      if (!ASSET_NAME.test(name) || (!required.has(name) && !/^mingle-ding-.*\.delta$/.test(name)))
+      if (!ASSET_NAME.test(name) || (!allowed.has(name) && !/^mingle-ding-.*\.delta$/.test(name)))
         throw new Error(`Unexpected build artifact: ${name}`);
       const digest = await sha256File(path);
       const previous = files.get(name);
