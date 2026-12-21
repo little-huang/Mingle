@@ -3,6 +3,11 @@
 Each version's section is its release notes, and what the update window shows.
 Releases are cut as described in [docs/releasing.md](docs/releasing.md).
 
+## 0.4.25
+
+- 新增 **Orca** 大脑引擎支持（覆盖本机 Orca 以及配对的远端电脑/服务器），可在新建或切换 Agent 引擎时直接选用，自动桥接远端回复且不泄露本机 `MINGLE_TOKEN`。
+- 支持从 `v0.4.24` 自动增量更新（`.delta`）。
+
 ## 0.4.24
 
 - **Mingle Ding 首个全平台正式公证版**（macOS Apple Silicon / Intel Apple 公证版 `.dmg` + Windows x64 / ARM64 `.exe` + Linux，内置每 6 小时自动检查与 `.delta` 增量更新）。
