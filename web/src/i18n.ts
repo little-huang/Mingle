@@ -108,6 +108,7 @@ const en = {
     "Who it is and what it does. For example: helps our hiking group plan routes and check the weather.",
   "create.brain": "Brain",
   "create.model": "Model",
+  "create.orcaBot": "Orca Bot",
   "create.notice":
     "The agent acts with your access to this computer. Anything it learns in one chat it may repeat in another.",
   "create.cancel": "Cancel",
@@ -496,6 +497,7 @@ const en = {
   "error.harness_env_unsupported":
     "This harness cannot receive the connection settings needed to reply in chat. Choose another harness.",
   "error.harness_incompatible": "This harness cannot apply the settings Mingle needs. Choose another harness.",
+  "error.orca_not_running": "Orca desktop is not running. Open Orca to connect its bots.",
   "error.name_required": "Give the agent a name.",
   "error.invalid_message_ids": "Select the messages again and try again.",
   "platform.wechat": "WeChat",
@@ -1197,6 +1199,7 @@ const zh: Record<MessageKey, string> = {
   "create.rolePlaceholder": "它是谁、做什么。例如：帮我们的徒步群规划路线、查天气。",
   "create.brain": "大脑",
   "create.model": "模型",
+  "create.orcaBot": "Orca Bot",
   "create.notice": "Agent 以你的权限在这台电脑上执行操作。它在一个聊天里得知的内容，可能会在另一个聊天里说出来。",
   "create.cancel": "取消",
   "status.offline": "离线",
@@ -1565,6 +1568,7 @@ const zh: Record<MessageKey, string> = {
   "error.harness_prompt_unsupported": "这个大脑暂时无法接收 Agent 的角色和操作指南，请选择其他大脑。",
   "error.harness_env_unsupported": "这个大脑暂时无法接收回复聊天所需的连接设置，请选择其他大脑。",
   "error.harness_incompatible": "这个大脑暂时无法应用 Mingle 所需的设置，请选择其他大脑。",
+  "error.orca_not_running": "Orca 桌面端未运行，请先打开 Orca 再连接它的 Bot。",
   "error.name_required": "请给 Agent 起个名字。",
   "error.invalid_message_ids": "请重新选择消息后再试。",
   "platform.wechat": "微信",

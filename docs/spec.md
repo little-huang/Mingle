@@ -436,7 +436,7 @@ owner 想让 Agent 用 webhook 地址、API key 这类密钥（"每天早上把�
 - **名字**：限定为 `^[A-Z_][A-Z0-9_]*$`，最长 128 个字符。`MINGLE_*` 是 Mingle 自己的，返回 `env_name_reserved`；harness 和 shell 依赖的系统变量（`PATH`、`HOME`、`SHELL`、`LANG`、`TMPDIR`、`NODE_OPTIONS`、`LC_*`、`LD_*`、`DYLD_*`，以及 Windows 的 `SYSTEMROOT`、`USERPROFILE` 等）返回 `env_name_system`；格式不对返回 `env_name_invalid`。值不能为空（`env_value_required`），最大 32 KB（`env_value_too_large`）。
 - **API**：`GET /v1/admin/agents/:id/env` 返回 `[{ name, updatedAt, missing }]`，`missing` 表示凭据存储里已经找不到这个值（例如用户在"钥匙串访问"里删掉了，或数据目录被拷到另一台电脑）；从不返回值。`PUT /v1/admin/agents/:id/env/:name`，参数 `{ value }`，新增或替换，只写不读。`DELETE /v1/admin/agents/:id/env/:name` 删除，不存在时返回 `env_not_found`。凭据存储写入失败时返回 `env_save_failed`，不带原始错误，因为原始错误里可能有值。
 - **运行时**：打开会话时从凭据存储读出变量，并进 harness 的 `env`，`MINGLE_*` 始终以 Mingle 的为准。值找不到的变量跳过，不阻断会话。改了变量后，和改角色、大脑一样**从下一条消息起生效**：Agent 空闲时立即用 `resume` 重开 harness 进程（OAR 的 `env` 作用于会话启动的进程，`resume` 会启动新进程，所以新值生效，对话不丢）；Agent 正在工作时不打断，本轮用旧值做完，结束后再重开。
-- **不接受环境变量的 harness**（目前是 Cursor，它的工具在 Mingle 进程里运行）：用户的变量不传，名字也不进指南，**值绝不写进提示词**，否则会进入 transcript 和模型厂商那边。控制台在环境变量一节标明"Cursor 读不到这些变量"；变量保留，换回其他 harness 后生效。
+- **不接受环境变量的 harness**（目前是 Cursor 和 Orca）：用户的变量不传，名字也不进指南，**值绝不写进提示词**，否则会进入 transcript 和模型厂商那边。控制台在环境变量一节标明该大脑读不到这些变量；变量保留，换回其他 harness 后生效。对于 **Orca** 大脑（`src/harness/orca.ts`），通过 `orca` CLI 发现本机、已配对服务器（`--on`）和已配对电脑（`--on-client`）上的 Bot 并列进模型下拉框；本机 Bot 通过内联指令调用本机 `mingle` CLI（单条未回复时做保守安全兜底），远端配对 Bot 绝不传入本机 `MINGLE_TOKEN` 或 `127.0.0.1` 地址，统一由本机 Mingle 收到 `orchestration reply` 后经 `/v1/agent/messages/reply` 过完整出站安全护栏代发。
 - **不泄露**：API 响应、日志、活动流和错误信息里都没有值。OAR 也会在自己的记录和错误里遮掉看起来像凭据的变量，但模型仍可能在回复里说出它们，所以控制台提示只放愿意交给 Agent 的密钥。
 - **不做**：读取已保存的值、改名（删掉后新增）、`.env` 文件导入。
 

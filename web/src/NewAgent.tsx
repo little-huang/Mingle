@@ -451,11 +451,12 @@ export function ModelPicker({
     kind: "unsupported",
   });
 
+  const label = harness === "orca" ? t("create.orcaBot") : t("create.model");
   const wrap = (control: React.ReactNode) =>
     inline ? (
       control
     ) : (
-      <Field label={t("create.model")} hint={value ? undefined : t("brain.defaultHint")}>
+      <Field label={label} hint={value ? undefined : t("brain.defaultHint")}>
         {control}
       </Field>
     );
@@ -481,7 +482,7 @@ export function ModelPicker({
   const fallback = list.kind === "ok" ? list.models.find((m) => m.isDefault) : undefined;
   return wrap(
     <Select
-      aria-label={t("create.model")}
+      aria-label={label}
       className={inline ? "!w-[220px]" : ""}
       value={value}
       onChange={(e) => onChange(e.target.value)}
