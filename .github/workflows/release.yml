@@ -39,14 +39,14 @@ jobs:
             test "$tag" = "v$version" || { echo "::error::tag $tag does not match package.json $version"; exit 1; }
             grep -q "^## $version\b" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## $version' section"; exit 1; }
           fi
-          mac_arm='{"name":"macOS-arm64","os":"macos-15","platform":"darwin/arm64"}'
-          mac_intel='{"name":"macOS-amd64","os":"macos-15","platform":"darwin/amd64"}'
+          mac_arm='{"name":"macOS-arm64","os":"macos-15-intel","platform":"darwin/arm64"}'
+          mac_intel='{"name":"macOS-amd64","os":"macos-15-intel","platform":"darwin/amd64"}'
           win='{"name":"Windows","os":"ubuntu-latest","platform":"windows/amd64,windows/arm64"}'
           linux='{"name":"Linux","os":"ubuntu-latest","platform":"linux/amd64,linux/arm64"}'
           prerelease=false
           case "$version" in *-*) prerelease=true ;; esac
           if [ -n "$tag" ] && [ "$prerelease" = true ]; then rows="[$mac_arm,$mac_intel,$win]"; else rows="[$mac_arm,$mac_intel,$win,$linux]"; fi
-          smoke_mac='{"name":"macOS","os":"macos-15","artifact":"mingle-macOS-arm64","glob":"*.dmg","arch":"arm64"}'
+          smoke_mac='{"name":"macOS","os":"macos-15-intel","artifact":"mingle-macOS-amd64","glob":"*.dmg","arch":"amd64"}'
           smoke_win='{"name":"Windows","os":"windows-latest","artifact":"mingle-Windows","glob":"*.exe","arch":"amd64"}'
           smoke_linux='{"name":"Linux","os":"ubuntu-latest","artifact":"mingle-Linux","glob":"*.tar.gz","arch":"amd64"}'
           if [ -n "$tag" ] && [ "$prerelease" = true ]; then smoke_rows="[$smoke_mac,$smoke_win]"; else smoke_rows="[$smoke_mac,$smoke_win,$smoke_linux]"; fi

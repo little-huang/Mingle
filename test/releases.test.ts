@@ -1014,13 +1014,13 @@ describe.skipIf(process.platform === "win32")("release workflow plan", () => {
     const out = await plan("9.8.7", "refs/tags/v9.8.7", "v9.8.7");
     expect(out.tag).toBe("v9.8.7");
     expect(out.platforms).toEqual(ALL_PLATFORMS);
-    expect(out.smoke).toContain("mingle-macOS-arm64");
+    expect(out.smoke).toContain("mingle-macOS-amd64");
   });
 
   it("builds macOS and Windows legs for a tagged prerelease", async () => {
     const out = await plan("9.8.7-beta.1", "refs/tags/v9.8.7-beta.1", "v9.8.7-beta.1");
     expect(out.platforms).toEqual(["darwin/arm64", "darwin/amd64", "windows/amd64,windows/arm64"]);
-    expect(out.smoke).toEqual(["mingle-macOS-arm64", "mingle-Windows"]);
+    expect(out.smoke).toEqual(["mingle-macOS-amd64", "mingle-Windows"]);
   });
 
   it("builds every platform for manual runs, stable or beta", async () => {
@@ -1039,7 +1039,7 @@ describe.skipIf(process.platform === "win32")("release workflow plan", () => {
     expect(YAML).not.toContain("max-parallel");
     expect(YAML).not.toContain("upload=-upload");
     expect(YAML).not.toContain(" $upload");
-    expect(YAML).toContain("mingle-macOS-arm64");
+    expect(YAML).toContain("mingle-macOS-amd64");
   });
 
   it("configures desktop/mygo.config.ts updater for little-huang/Mingle with a valid 32-byte Ed25519 public key", async () => {
