@@ -455,7 +455,7 @@ function SetupFlow({ agent, info, onDone }: { agent: AgentView; info: PlatformIn
     try {
       setSetup(await api.setupAction(platform, action, agent.remote?.id));
     } catch (e) {
-      setError(errorText(t, e));
+      setError(errorText(t, e, platform));
     } finally {
       setActing(null);
     }
@@ -469,7 +469,7 @@ function SetupFlow({ agent, info, onDone }: { agent: AgentView; info: PlatformIn
       setConnected(true);
       setTimeout(onDone, 2500);
     } catch (e) {
-      setError(errorText(t, e));
+      setError(errorText(t, e, platform));
       void refresh();
     } finally {
       setBusy(false);

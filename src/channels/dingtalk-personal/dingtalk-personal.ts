@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute } from "node:path";
+import { MingleError } from "../../core/errors.ts";
 import type {
   BotIdentity,
   Capabilities,
@@ -191,16 +192,31 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
     async act(action: string) {
       if (action === "install") {
         if (!runner.installDws) {
-          throw new Error("Automatic dws installation is not available in this environment");
+          throw new MingleError(
+            "dws_install_failed",
+            "automatic dws installation is not available in this environment",
+          );
         }
-        await runner.installDws();
+        try {
+          await runner.installDws();
+        } catch (error) {
+          throw classifyInstallError(error);
+        }
         return;
       }
       if (action === "login") {
-        await runner.execJson(["auth", "login", "--format", "json", ...profileFlags()], {
-          timeoutMs: 180_000,
-          allowNonJson: true,
-        });
+        const bin = await runner.findBinary().catch(() => undefined);
+        if (!bin) {
+          throw new MingleError("dws_not_found", "install dws first before signing in");
+        }
+        try {
+          await runner.execJson(["auth", "login", "--yes", "--format", "json", ...profileFlags()], {
+            timeoutMs: 180_000,
+            allowNonJson: true,
+          });
+        } catch (error) {
+          throw classifyLoginError(error);
+        }
       }
     },
   };
@@ -230,7 +246,7 @@ export function dingtalkPersonalChannel(options: DingtalkPersonalOptions = {}): 
       let auth = await readAuthStatus(runner, pFlags);
       if (!auth?.authenticated) {
         try {
-          await runner.execJson(["auth", "login", "--format", "json", ...pFlags], {
+          await runner.execJson(["auth", "login", "--yes", "--format", "json", ...pFlags], {
             timeoutMs: 180_000,
             signal,
             allowNonJson: true,
@@ -1026,13 +1042,27 @@ async function readSelfContact(
   try {
     const res = await runner.execJson(["contact", "user", "get-self", "--format", "json", ...profileFlags]);
     if (!isRecord(res)) return undefined;
-    const emp = isRecord(res.orgEmployeeModel) ? res.orgEmployeeModel : res;
-    const userId = asNonEmptyString(emp.userId ?? emp.user_id ?? res.userId ?? res.user_id);
-    const userName = asNonEmptyString(emp.orgUserName ?? emp.name ?? res.name ?? res.userName);
+    // Real `dws contact user get-self` returns `{ success: true, result: [{ orgEmployeeModel: {...} }] }`.
+    const firstResult = Array.isArray(res.result)
+      ? res.result.find((item) => isRecord(item))
+      : isRecord(res.result)
+        ? res.result
+        : undefined;
+    const container = isRecord(firstResult) ? firstResult : res;
+    const emp = isRecord(container.orgEmployeeModel) ? container.orgEmployeeModel : container;
+    const userId = asNonEmptyString(
+      emp.userId ?? emp.user_id ?? container.userId ?? container.user_id ?? res.userId ?? res.user_id,
+    );
+    const userName = asNonEmptyString(
+      emp.orgUserName ?? emp.name ?? container.name ?? container.userName ?? res.name ?? res.userName,
+    );
     const openDingTalkId = asNonEmptyString(
       emp.openDingTalkId ??
         emp.open_dingtalk_id ??
         emp.openDingtalkId ??
+        container.openDingTalkId ??
+        container.open_dingtalk_id ??
+        container.openDingtalkId ??
         res.openDingTalkId ??
         res.open_dingtalk_id ??
         res.openDingtalkId,
@@ -1280,6 +1310,41 @@ function mapSendError(error: unknown): SendResult {
     retryable: false,
     detail: error instanceof Error ? error.message : String(error),
   };
+}
+
+function classifyInstallError(error: unknown): MingleError {
+  if (error instanceof MingleError) return error;
+  const text = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (
+    text.includes("could not resolve") ||
+    text.includes("econn") ||
+    text.includes("enotfound") ||
+    text.includes("etimedout") ||
+    text.includes("network") ||
+    text.includes("fetch failed") ||
+    text.includes("timed out")
+  ) {
+    return new MingleError("dws_install_network", "could not download dws; check network or proxy settings");
+  }
+  if (text.includes("eacces") || text.includes("eperm") || text.includes("permission denied")) {
+    return new MingleError("dws_install_permission", "permission denied while installing dws");
+  }
+  return new MingleError("dws_install_failed", "automatic dws installation failed; install dws manually in a terminal");
+}
+
+function classifyLoginError(error: unknown): MingleError {
+  if (error instanceof MingleError) return error;
+  if (error instanceof DwsCliError && error.timedOut) {
+    return new MingleError("dws_login_timeout", "DingTalk sign-in timed out; try again");
+  }
+  const text = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (text.includes("timed out") || text.includes("timeout")) {
+    return new MingleError("dws_login_timeout", "DingTalk sign-in timed out; try again");
+  }
+  if (text.includes("not found") && text.includes("dws")) {
+    return new MingleError("dws_not_found", "install dws first before signing in");
+  }
+  return new MingleError("dws_login_failed", "DingTalk sign-in did not complete; try again");
 }
 
 function mapOnboardingError(error: unknown): "network" | "denied" | "not_signed_in" | "unknown" {

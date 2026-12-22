@@ -1004,10 +1004,18 @@ export function createApi(mingle: Mingle): Hono<Env> {
 
   /** A setup step the person clicked: open a settings pane, or let macOS ask for a permission. */
   app.post("/v1/admin/platforms/:platform/setup/:action", async (c) => {
-    const setup = mingle.channel(c.req.param("platform") as Platform).setup;
+    const platform = c.req.param("platform") as Platform;
+    const setup = mingle.channel(platform).setup;
     const action = c.req.param("action");
     if (!setup?.actions.includes(action)) throw new MingleError("setup_action_unknown", "reload the page", 404);
-    await setup.act(action);
+    try {
+      await setup.act(action);
+    } catch (error) {
+      const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+      mingle.log(`setup ${platform}/${action} failed: ${detail}`);
+      if (error instanceof MingleError) throw error;
+      throw new MingleError("setup_action_failed", "setup step failed; check ~/.mingle/logs/mingle.log");
+    }
     return c.json(await setup.check());
   });
 

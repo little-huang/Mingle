@@ -15,6 +15,7 @@ import {
   evaluateDwsStreamStatus,
 } from "../src/channels/dingtalk-personal/dingtalk-personal.ts";
 import {
+  buildDwsExecEnv,
   createDwsRunner,
   DwsCliError,
   type DwsExecOptions,
@@ -30,6 +31,7 @@ import {
   parseDwsEventLine,
   parsePolledMessage,
 } from "../src/channels/dingtalk-personal/parser.ts";
+import { MingleError } from "../src/core/errors.ts";
 
 // ------------------------------------------------------------------ test doubles
 
@@ -522,6 +524,122 @@ describe("setup and onboard", () => {
       ["auth", "status"],
       ["contact", "user"],
     ]);
+  });
+
+  it("unwraps result[0].orgEmployeeModel from real dws contact user get-self responses", async () => {
+    const runner = new FakeDwsRunner();
+    runner.execHandler = (args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return {
+          success: true,
+          authenticated: true,
+          user_id: "116759226639811031",
+          user_name: "黄宝成",
+          corp_id: "ding8bbf",
+          corp_name: "众联成业",
+        };
+      }
+      if (args[0] === "contact") {
+        return {
+          success: true,
+          result: [
+            {
+              isAdmin: true,
+              orgEmployeeModel: {
+                openDingTalkId: "DvkRealOpenId123",
+                orgUserName: "黄宝成",
+                userId: "116759226639811031",
+              },
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    const channel = dingtalkPersonalChannel({ runner });
+    const events: OnboardingEvent[] = [];
+    for await (const ev of channel.onboard(undefined, new AbortController().signal)) {
+      events.push(ev);
+    }
+
+    expect(events[0]).toMatchObject({
+      kind: "succeeded",
+      credentials: {
+        userId: "116759226639811031",
+        openDingTalkId: "DvkRealOpenId123",
+      },
+      bot: {
+        id: "DvkRealOpenId123",
+        name: "黄宝成",
+        senderId: "DvkRealOpenId123",
+      },
+      ownerId: "DvkRealOpenId123",
+    });
+  });
+
+  it("maps setup install and login failures to structured MingleError codes and passes --yes on login", async () => {
+    const runner = new FakeDwsRunner();
+    const channel = dingtalkPersonalChannel({ runner });
+
+    // Missing dws when clicking login -> dws_not_found.
+    runner.binary = undefined;
+    await expect(channel.setup?.act("login")).rejects.toMatchObject({
+      name: "MingleError",
+      code: "dws_not_found",
+    });
+
+    // Install failures classify network / permission / generic cleanly.
+    runner.installDws = async () => {
+      throw new DwsCliError({ message: "curl: (6) Could not resolve host", reason: "install_failed" });
+    };
+    await expect(channel.setup?.act("install")).rejects.toMatchObject({
+      name: "MingleError",
+      code: "dws_install_network",
+    });
+
+    runner.installDws = async () => {
+      throw new DwsCliError({ message: "npm error EACCES: permission denied", reason: "install_failed" });
+    };
+    await expect(channel.setup?.act("install")).rejects.toMatchObject({
+      name: "MingleError",
+      code: "dws_install_permission",
+    });
+
+    // Login uses --yes and maps timeout vs generic failure to MingleError.
+    runner.binary = "/opt/homebrew/bin/dws";
+    runner.execHandler = () => {
+      throw new DwsCliError({ message: "timed out", timedOut: true });
+    };
+    await expect(channel.setup?.act("login")).rejects.toMatchObject({
+      name: "MingleError",
+      code: "dws_login_timeout",
+    });
+    expect(runner.execCalls.at(-1)?.args).toContain("--yes");
+
+    runner.execHandler = () => {
+      throw new DwsCliError({ message: "OAuth callback refused", exitCode: 1 });
+    };
+    const err = await channel.setup?.act("login").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MingleError);
+    expect((err as MingleError).code).toBe("dws_login_failed");
+  });
+
+  it("augments minimal Finder PATH with bundled node and standard bin directories", () => {
+    const env = buildDwsExecEnv(
+      { PATH: "/usr/bin:/bin" },
+      {
+        platform: "darwin",
+        home: "/Users/alice",
+        execPath: "/Applications/Mingle Ding.app/Contents/Resources/node/bin/node",
+      },
+    );
+    const entries = (env.PATH ?? "").split(":");
+    expect(entries).toContain("/usr/bin");
+    expect(entries).toContain("/Applications/Mingle Ding.app/Contents/Resources/node/bin");
+    expect(entries).toContain("/Users/alice/.local/bin");
+    expect(entries).toContain("/opt/homebrew/bin");
+    expect(entries).toContain("/usr/local/bin");
   });
 });
 

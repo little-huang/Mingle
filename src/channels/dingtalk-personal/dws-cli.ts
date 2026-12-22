@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync, constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
 /**
  * Process boundary for DingTalk's `dws` CLI (`v1.0.61+`).
@@ -172,6 +172,10 @@ export async function findDwsBinary(options: FindBinaryOptions = {}): Promise<st
   if (platform === "win32" || localAppData) {
     if (localAppData) add(join(localAppData, "dws", "dws.exe"));
   }
+  const appData = env.APPDATA;
+  if (platform === "win32" && appData) {
+    add(join(appData, "npm", "dws.cmd"));
+  }
 
   const pathEnv = env.PATH ?? env.Path ?? "";
   const sep = platform === "win32" ? ";" : delimiter;
@@ -184,6 +188,57 @@ export async function findDwsBinary(options: FindBinaryOptions = {}): Promise<st
     if (await exists(candidate)) return candidate;
   }
   return undefined;
+}
+
+export interface BuildDwsExecEnvOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly home?: string;
+  readonly execPath?: string;
+}
+
+/**
+ * Augments the child process environment so `dws` (including npm-wrapped `#!/usr/bin/env node`
+ * scripts launched from macOS Finder with a minimal PATH) can always resolve `node` and `~/.local/bin`.
+ */
+export function buildDwsExecEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  options: BuildDwsExecEnvOptions = {},
+): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir();
+  const execPath = options.execPath ?? process.execPath;
+  const sep = platform === "win32" ? ";" : ":";
+  const pathKey = platform === "win32" && "Path" in baseEnv && !("PATH" in baseEnv) ? "Path" : "PATH";
+  const existing = (baseEnv[pathKey] ?? "")
+    .split(sep)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const seen = new Set(platform === "win32" ? existing.map((e) => e.toLowerCase()) : existing);
+
+  const extras: string[] = [];
+  const push = (dir: string | undefined) => {
+    const clean = dir?.trim();
+    if (!clean) return;
+    const key = platform === "win32" ? clean.toLowerCase() : clean;
+    if (seen.has(key)) return;
+    seen.add(key);
+    extras.push(clean);
+  };
+
+  if (execPath) push(dirname(execPath));
+  push(join(home, ".local", "bin"));
+  if (platform === "win32") {
+    if (baseEnv.LOCALAPPDATA) push(join(baseEnv.LOCALAPPDATA, "dws"));
+    if (baseEnv.APPDATA) push(join(baseEnv.APPDATA, "npm"));
+  } else {
+    push("/opt/homebrew/bin");
+    push("/usr/local/bin");
+  }
+
+  return {
+    ...baseEnv,
+    [pathKey]: [...existing, ...extras].join(sep),
+  };
 }
 
 /** Parses structured error metadata from `dws` JSON output or diagnostic key=value stderr lines. */
@@ -297,6 +352,7 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
           {
             timeout: timeoutMs,
             maxBuffer: MAX_EXEC_BUFFER_BYTES,
+            env: buildDwsExecEnv(),
             ...(execOptions.cwd ? { cwd: execOptions.cwd } : {}),
             ...(execOptions.signal ? { signal: execOptions.signal } : {}),
           },
@@ -378,6 +434,7 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
         "dws";
       const child = spawn(bin, [...args], {
         stdio: ["pipe", "pipe", "pipe"],
+        env: buildDwsExecEnv(),
         ...(spawnOptions.cwd ? { cwd: spawnOptions.cwd } : {}),
       });
 
@@ -445,42 +502,65 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
     },
 
     async installDws(): Promise<void> {
+      const installEnv: NodeJS.ProcessEnv = {
+        ...buildDwsExecEnv(),
+        DWS_NO_SKILLS: "1",
+      };
       const runInstaller = (bin: string, args: readonly string[]): Promise<void> =>
         new Promise((resolve, reject) => {
-          execFile(bin, [...args], { timeout: 300_000, maxBuffer: MAX_EXEC_BUFFER_BYTES }, (error, _out, stderr) => {
-            if (error) {
-              reject(
-                new DwsCliError({
-                  message: String(stderr ?? "").trim() || error.message || `Failed to run ${bin}`,
-                  stderr: String(stderr ?? ""),
-                  reason: "install_failed",
-                  retryable: true,
-                }),
-              );
-              return;
-            }
-            resolve();
-          });
+          execFile(
+            bin,
+            [...args],
+            { timeout: 300_000, maxBuffer: MAX_EXEC_BUFFER_BYTES, env: installEnv },
+            (error, stdout, stderr) => {
+              if (error) {
+                const detail = String(stderr ?? "").trim() || String(stdout ?? "").trim() || error.message;
+                reject(
+                  new DwsCliError({
+                    message: detail || `Failed to run ${bin}`,
+                    stderr: String(stderr ?? ""),
+                    stdout: String(stdout ?? ""),
+                    reason: "install_failed",
+                    retryable: true,
+                  }),
+                );
+                return;
+              }
+              resolve();
+            },
+          );
         });
 
       const candidates: Array<{ bin: string; args: readonly string[] }> = [];
-      if (process.platform === "darwin") {
-        for (const brew of ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) {
-          if (existsSync(brew)) {
-            candidates.push({ bin: brew, args: ["install", "dingtalk/tap/dws"] });
-            break;
-          }
-        }
+      if (process.platform === "win32") {
+        candidates.push({
+          bin: "powershell.exe",
+          args: [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$env:DWS_NO_SKILLS='1'; irm https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.ps1 | iex",
+          ],
+        });
+        candidates.push({ bin: "npm.cmd", args: ["install", "-g", "dingtalk-workspace-cli"] });
+      } else {
+        // Official zero-dependency native installer: writes `~/.local/bin/dws`, needs no Homebrew/Node/root,
+        // and auto-falls back to Gitee on mainland China networks.
+        candidates.push({
+          bin: "/bin/sh",
+          args: [
+            "-c",
+            "curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | DWS_NO_SKILLS=1 sh",
+          ],
+        });
+        const npmBin = existsSync("/opt/homebrew/bin/npm")
+          ? "/opt/homebrew/bin/npm"
+          : existsSync("/usr/local/bin/npm")
+            ? "/usr/local/bin/npm"
+            : "npm";
+        candidates.push({ bin: npmBin, args: ["install", "-g", "dingtalk-workspace-cli"] });
       }
-      const npmBin =
-        process.platform === "win32"
-          ? "npm.cmd"
-          : existsSync("/opt/homebrew/bin/npm")
-            ? "/opt/homebrew/bin/npm"
-            : existsSync("/usr/local/bin/npm")
-              ? "/usr/local/bin/npm"
-              : "npm";
-      candidates.push({ bin: npmBin, args: ["install", "-g", "dingtalk-workspace-cli"] });
 
       let lastErr: unknown;
       for (const candidate of candidates) {

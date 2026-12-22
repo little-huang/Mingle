@@ -320,7 +320,7 @@ const en = {
   "dingtalk-personal.why.dws_installed": "Mingle Ding uses the official dws CLI to listen and send from your account.",
   "dingtalk-personal.why.dws_logged_in": "Authorizes local access to your DingTalk chats without a server.",
   "dingtalk-personal.how.dws_installed":
-    "Click Install DWS CLI below, or install manually (macOS: brew install dingtalk/tap/dws or npm i -g dingtalk-workspace-cli).",
+    "Click Install DWS CLI below, or run `curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | sh` (macOS/Linux) or `npm i -g dingtalk-workspace-cli`.",
   "dingtalk-personal.how.dws_logged_in": "Click Sign in with DingTalk QR and confirm on your phone.",
   "dingtalk-personal.connectHint": "New groups default to Draft Approval mode so nothing is sent before you review it.",
   "dingtalk-personal.done":
@@ -488,6 +488,23 @@ const en = {
   "error.onboarding_not_signed_in": "This Mac's Messages is not signed in to iMessage. Sign in, then try again.",
   "error.onboarding_permission_missing":
     "macOS has not given Mingle the access it needs. Turn on Full Disk Access for Mingle, allow it to control Messages (System Settings → Privacy & Security → Automation), then try again.",
+  "error.dingtalk-personal.onboarding_not_signed_in":
+    "DingTalk DWS is not signed in yet. Complete step 2 (Sign in with DingTalk QR) first, then try again.",
+  "error.dingtalk-personal.onboarding_permission_missing":
+    "DWS CLI was not found on this computer. Complete step 1 (Install DWS CLI) first, then try again.",
+  "error.dws_not_found": "DWS CLI was not found on this computer. Install DWS CLI in step 1 first.",
+  "error.dws_install_network":
+    "Could not download DWS CLI. Check your network or proxy settings and retry, or install it manually in a terminal.",
+  "error.dws_install_permission":
+    "Permission denied while installing DWS CLI. Run the official install script in a terminal to install into your user folder.",
+  "error.dws_install_failed":
+    "Automatic DWS CLI installation failed. Run the official install command in a terminal, then return here.",
+  "error.dws_login_timeout":
+    "DingTalk sign-in timed out. Click Sign in with DingTalk QR again and confirm on your phone.",
+  "error.dws_login_failed":
+    "DingTalk sign-in did not complete. Make sure the authorization page opened in your browser and confirm in DingTalk, or run `dws auth login` in a terminal.",
+  "error.setup_action_failed":
+    "This setup step could not finish. Retry, or check ~/.mingle/logs/mingle.log for details.",
   "error.onboarding_insufficient_scope":
     "This token is missing a permission Mingle needs. Make a classic token with the notifications and repo scopes: fine-grained tokens cannot read notifications.",
   "error.bot_in_use": "This bot is already connected to another agent.",
@@ -1404,7 +1421,7 @@ const zh: Record<MessageKey, string> = {
   "dingtalk-personal.why.dws_installed": "Mingle Ding 通过官方 dws 监听个人消息并代你发送。",
   "dingtalk-personal.why.dws_logged_in": "授权本地读取和回复你的钉钉消息，不经过任何第三方服务器。",
   "dingtalk-personal.how.dws_installed":
-    "点下方「一键安装 DWS」自动安装（也可手动执行 brew install dingtalk/tap/dws），装完自动打勾。",
+    "点下方「一键安装 DWS」自动安装（也可在终端运行 `curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | sh` 或 `npm i -g dingtalk-workspace-cli`），装完自动打勾。",
   "dingtalk-personal.how.dws_logged_in": "点击「钉钉扫码登录 DWS」，用手机钉钉扫码确认即可。",
   "dingtalk-personal.connectHint": "新加入的群默认进入「先出草稿确认」模式，审核满意后再按群开自动。",
   "dingtalk-personal.done": "已连接。可到「规则与草稿」页设置监听时长（1分/5分/1小时）、禁发黑名单和自动回复群。",
@@ -1561,6 +1578,19 @@ const zh: Record<MessageKey, string> = {
   "error.onboarding_not_signed_in": "这台 Mac 的「信息」还没有登录 iMessage，请登录后重试。",
   "error.onboarding_permission_missing":
     "macOS 还没有给 Mingle 所需的权限。请为 Mingle 打开完全磁盘访问权限，并允许它控制「信息」（系统设置 → 隐私与安全性 → 自动化），然后重试。",
+  "error.dingtalk-personal.onboarding_not_signed_in":
+    "钉钉 DWS 尚未登录，请先完成第 2 步「钉钉扫码登录 DWS」后再连接。",
+  "error.dingtalk-personal.onboarding_permission_missing":
+    "本机未检测到 dws 命令，请先完成第 1 步「一键安装 DWS」后再连接。",
+  "error.dws_not_found": "本机未检测到 dws 命令，请先完成第 1 步安装。",
+  "error.dws_install_network": "下载 DWS 安装包失败，请检查网络或代理设置后重试，或在终端运行官方安装脚本。",
+  "error.dws_install_permission": "安装 DWS 权限不足，请在终端运行官方安装脚本将其安装到用户目录（~/.local/bin）。",
+  "error.dws_install_failed":
+    "自动安装 DWS 失败，请在终端运行官方安装命令后回来重试（详细日志见 ~/.mingle/logs/mingle.log）。",
+  "error.dws_login_timeout": "钉钉扫码登录超时，请重新点击「钉钉扫码登录 DWS」并在手机钉钉确认授权。",
+  "error.dws_login_failed":
+    "钉钉登录未完成，请确认浏览器打开了授权页并在手机钉钉同意（或在终端运行 `dws auth login` 后回来重试）。",
+  "error.setup_action_failed": "配置步骤执行失败，请重试或查看 ~/.mingle/logs/mingle.log 定位具体原因。",
   "error.onboarding_insufficient_scope":
     "这个 token 缺少 Mingle 需要的权限。请创建带 notifications 和 repo 权限的 classic token，fine-grained token 读不了通知。",
   "error.bot_in_use": "这个机器人已经接入了另一个 Agent。",
@@ -2200,9 +2230,14 @@ export function useLocaleSettings() {
 }
 
 /** A known error code in the user's language; otherwise the server's own English explanation. */
-export function errorText(t: Translate, error: unknown): string {
+export function errorText(t: Translate, error: unknown, platform?: string): string {
   if (error && typeof error === "object" && "code" in error) {
-    const key = `error.${String(error.code)}`;
+    const code = String(error.code);
+    if (platform) {
+      const scoped = `error.${platform}.${code}`;
+      if (scoped in en) return t(scoped as MessageKey);
+    }
+    const key = `error.${code}`;
     if (key in en) return t(key as MessageKey);
     if ("next" in error && error.next) return String(error.next);
   }
