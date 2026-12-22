@@ -22,6 +22,7 @@ import {
   type DwsRunner,
   type DwsStreamHandle,
   findDwsBinary,
+  needsWindowsCmdShell,
   parseDwsErrorPayload,
 } from "../src/channels/dingtalk-personal/dws-cli.ts";
 import {
@@ -632,14 +633,69 @@ describe("setup and onboard", () => {
         platform: "darwin",
         home: "/Users/alice",
         execPath: "/Applications/Mingle Ding.app/Contents/Resources/node/bin/node",
+        binaryPath: "/Users/alice/.nvm/versions/node/v22.14.0/bin/dws",
       },
     );
     const entries = (env.PATH ?? "").split(":");
     expect(entries).toContain("/usr/bin");
+    expect(entries).toContain("/Users/alice/.nvm/versions/node/v22.14.0/bin");
     expect(entries).toContain("/Applications/Mingle Ding.app/Contents/Resources/node/bin");
     expect(entries).toContain("/Users/alice/.local/bin");
     expect(entries).toContain("/opt/homebrew/bin");
     expect(entries).toContain("/usr/local/bin");
+  });
+
+  it("discovers dws across nvm, volta, pnpm on macOS and native/npm/cmd shims on Windows", async () => {
+    // macOS nvm newest version wins.
+    const nvmHit = await findDwsBinary({
+      env: { PATH: "/usr/bin:/bin" },
+      home: "/Users/alice",
+      platform: "darwin",
+      listDir: (dir) => (dir === "/Users/alice/.nvm/versions/node" ? ["v20.11.0", "v22.14.0"] : []),
+      exists: async (p) =>
+        p === "/Users/alice/.nvm/versions/node/v22.14.0/bin/dws" ||
+        p === "/Users/alice/.nvm/versions/node/v20.11.0/bin/dws",
+    });
+    expect(nvmHit).toBe("/Users/alice/.nvm/versions/node/v22.14.0/bin/dws");
+
+    // macOS pnpm global bin.
+    const pnpmHit = await findDwsBinary({
+      env: { PATH: "/usr/bin:/bin" },
+      home: "/Users/alice",
+      platform: "darwin",
+      listDir: () => [],
+      exists: async (p) => p === "/Users/alice/Library/pnpm/dws",
+    });
+    expect(pnpmHit).toBe("/Users/alice/Library/pnpm/dws");
+
+    // Windows prefers native vendored dws.exe inside npm global package over dws.cmd.
+    const winVendor = await findDwsBinary({
+      env: {
+        Path: "C:\\Windows\\System32",
+        APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+      },
+      home: "C:\\Users\\Alice",
+      platform: "win32",
+      exists: async (p) =>
+        p.endsWith("vendor/dws.exe") ||
+        p.endsWith("vendor\\dws.exe") ||
+        p.endsWith("npm/dws.cmd") ||
+        p.endsWith("npm\\dws.cmd"),
+    });
+    expect(winVendor).toMatch(/vendor[/\\]dws\.exe$/);
+
+    // Windows falls back to dws.cmd when only shim exists, and flags shell: true for .cmd/.bat.
+    const winCmd = await findDwsBinary({
+      env: { Path: "C:\\Tools", APPDATA: "C:\\Users\\Alice\\AppData\\Roaming" },
+      home: "C:\\Users\\Alice",
+      platform: "win32",
+      exists: async (p) => p.endsWith("npm/dws.cmd") || p.endsWith("npm\\dws.cmd"),
+    });
+    expect(winCmd).toMatch(/dws\.cmd$/);
+    expect(needsWindowsCmdShell("C:\\Users\\Alice\\AppData\\Roaming\\npm\\dws.cmd", "win32")).toBe(true);
+    expect(needsWindowsCmdShell("C:\\Users\\Alice\\.local\\bin\\dws.exe", "win32")).toBe(false);
+    expect(needsWindowsCmdShell("/opt/homebrew/bin/dws", "darwin")).toBe(false);
   });
 });
 

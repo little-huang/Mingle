@@ -299,7 +299,7 @@ const en = {
   "connect.openConsole": "Open the developer console",
   "connect.tokenShape":
     "This does not look like a token from here. Pasting the whole message works too: Mingle picks the token out.",
-  "setup.checking": "Checking this Mac…",
+  "setup.checking": "Checking this computer…",
   "setup.live": "Mingle checks again every few seconds. Each step ticks itself off once it is done.",
   "setup.action.open_messages": "Open Messages",
   "setup.action.open_full_disk_access": "Open System Settings",
@@ -320,7 +320,7 @@ const en = {
   "dingtalk-personal.why.dws_installed": "Mingle Ding uses the official dws CLI to listen and send from your account.",
   "dingtalk-personal.why.dws_logged_in": "Authorizes local access to your DingTalk chats without a server.",
   "dingtalk-personal.how.dws_installed":
-    "Click Install DWS CLI below, or run `curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | sh` (macOS/Linux) or `npm i -g dingtalk-workspace-cli`.",
+    "Click Install DWS CLI below, or install manually in a terminal (macOS/Linux: `curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | sh`; Windows PowerShell: `irm https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.ps1 | iex`).",
   "dingtalk-personal.how.dws_logged_in": "Click Sign in with DingTalk QR and confirm on your phone.",
   "dingtalk-personal.connectHint": "New groups default to Draft Approval mode so nothing is sent before you review it.",
   "dingtalk-personal.done":
@@ -1400,7 +1400,7 @@ const zh: Record<MessageKey, string> = {
   "copy.done": "已复制",
   "connect.openConsole": "打开开发者后台",
   "connect.tokenShape": "看起来不像这里要的 token。整段消息粘贴进来也可以，Mingle 会自己找出 token。",
-  "setup.checking": "正在检查这台 Mac…",
+  "setup.checking": "正在检查本机环境…",
   "setup.live": "Mingle 每隔几秒自动检查一次，做完的步骤会自己打勾。",
   "setup.action.open_messages": "打开「信息」",
   "setup.action.open_full_disk_access": "打开系统设置",
@@ -1421,7 +1421,7 @@ const zh: Record<MessageKey, string> = {
   "dingtalk-personal.why.dws_installed": "Mingle Ding 通过官方 dws 监听个人消息并代你发送。",
   "dingtalk-personal.why.dws_logged_in": "授权本地读取和回复你的钉钉消息，不经过任何第三方服务器。",
   "dingtalk-personal.how.dws_installed":
-    "点下方「一键安装 DWS」自动安装（也可在终端运行 `curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | sh` 或 `npm i -g dingtalk-workspace-cli`），装完自动打勾。",
+    "点下方「一键安装 DWS」自动安装（也可手动安装：macOS/Linux 终端运行 `curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh | sh`，Windows PowerShell 运行 `irm https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.ps1 | iex`），装完自动打勾。",
   "dingtalk-personal.how.dws_logged_in": "点击「钉钉扫码登录 DWS」，用手机钉钉扫码确认即可。",
   "dingtalk-personal.connectHint": "新加入的群默认进入「先出草稿确认」模式，审核满意后再按群开自动。",
   "dingtalk-personal.done": "已连接。可到「规则与草稿」页设置监听时长（1分/5分/1小时）、禁发黑名单和自动回复群。",

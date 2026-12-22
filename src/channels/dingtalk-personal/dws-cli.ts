@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, constants as fsConstants } from "node:fs";
+import { existsSync, constants as fsConstants, readdirSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -118,6 +118,8 @@ export interface FindBinaryOptions {
   readonly home?: string;
   readonly platform?: NodeJS.Platform;
   readonly exists?: (path: string) => Promise<boolean>;
+  /** Injectable directory listing for deterministic tests (e.g. `~/.nvm/versions/node`). */
+  readonly listDir?: (dir: string) => readonly string[];
 }
 
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
@@ -134,54 +136,112 @@ async function defaultExists(candidate: string, platform: NodeJS.Platform): Prom
   }
 }
 
+/** Lists direct subdirectory names safely (used to probe `~/.nvm/versions/node` without spawning a shell). */
+function defaultListDir(dir: string): readonly string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** Sorts semver-like folder names (`v24.1.0`, `v22.22.1`) descending so the newest version is tried first. */
+function compareVersionsDesc(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, "")
+      .split(".")
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+/** Windows `.cmd`/`.bat` shims require `shell: true` on Node 20.12+/24+ (otherwise `spawn` throws `EINVAL`). */
+export function needsWindowsCmdShell(binary: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" && /\.(cmd|bat)$/i.test(binary.trim());
+}
+
 /**
  * Resolves the `dws` executable path without spawning a subprocess.
  *
  * Order:
  * 1. `DWS_BIN` environment variable
- * 2. `~/.local/bin/dws` (or `dws.exe` on Windows)
- * 3. `/opt/homebrew/bin/dws`
- * 4. `/usr/local/bin/dws`
- * 5. Windows `%LOCALAPPDATA%/dws/dws.exe`
- * 6. Entries on `PATH`
+ * 2. `~/.local/bin/dws` (or `dws.exe` on Windows — official installer target)
+ * 3. Standard system locations (`/opt/homebrew/bin`, `/usr/local/bin`, Windows `%LOCALAPPDATA%\dws`)
+ * 4. Common Node/package-manager global shims (nvm, fnm, volta, pnpm, mise, asdf, scoop, `%APPDATA%\npm`)
+ * 5. Entries on `PATH` (`.exe` before `.cmd` on Windows)
  */
 export async function findDwsBinary(options: FindBinaryOptions = {}): Promise<string | undefined> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const home = options.home ?? homedir();
   const exists = options.exists ?? ((p: string) => defaultExists(p, platform));
-  const binName = platform === "win32" ? "dws.exe" : "dws";
+  const listDir = options.listDir ?? defaultListDir;
+  const isWin = platform === "win32";
+  const binNames = isWin ? ["dws.exe", "dws.cmd"] : ["dws"];
 
   const candidates: string[] = [];
   const seen = new Set<string>();
   const add = (p: string | undefined) => {
     if (!p) return;
     const trimmed = p.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
+    if (!trimmed) return;
+    const key = isWin ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) return;
+    seen.add(key);
     candidates.push(trimmed);
+  };
+  const addDir = (dir: string | undefined) => {
+    const clean = dir?.trim();
+    if (!clean) return;
+    for (const name of binNames) add(join(clean, name));
   };
 
   add(env.DWS_BIN);
-  add(join(home, ".local", "bin", binName));
-  if (platform !== "win32") {
+  addDir(join(home, ".local", "bin"));
+
+  if (isWin) {
+    if (env.LOCALAPPDATA) add(join(env.LOCALAPPDATA, "dws", "dws.exe"));
+    // Prefer the native vendored exe from global npm install over `dws.cmd` when present.
+    if (env.APPDATA) {
+      add(join(env.APPDATA, "npm", "node_modules", "dingtalk-workspace-cli", "vendor", "dws.exe"));
+      addDir(join(env.APPDATA, "npm"));
+    }
+    if (env.LOCALAPPDATA) addDir(join(env.LOCALAPPDATA, "pnpm"));
+    addDir(env.PNPM_HOME);
+    addDir(env.VOLTA_HOME ? join(env.VOLTA_HOME, "bin") : join(home, ".volta", "bin"));
+    addDir(env.NVM_SYMLINK);
+    addDir(join(home, "scoop", "shims"));
+  } else {
     add("/opt/homebrew/bin/dws");
     add("/usr/local/bin/dws");
-  }
-  const localAppData = env.LOCALAPPDATA;
-  if (platform === "win32" || localAppData) {
-    if (localAppData) add(join(localAppData, "dws", "dws.exe"));
-  }
-  const appData = env.APPDATA;
-  if (platform === "win32" && appData) {
-    add(join(appData, "npm", "dws.cmd"));
+    if (env.LOCALAPPDATA) add(join(env.LOCALAPPDATA, "dws", "dws.exe"));
+    addDir(env.VOLTA_HOME ? join(env.VOLTA_HOME, "bin") : join(home, ".volta", "bin"));
+    addDir(env.PNPM_HOME);
+    addDir(join(home, "Library", "pnpm"));
+    addDir(join(home, ".local", "share", "pnpm"));
+    addDir(join(home, ".npm-global", "bin"));
+    addDir(join(home, ".asdf", "shims"));
+    addDir(join(home, ".local", "share", "mise", "shims"));
+    addDir(join(home, ".fnm", "current", "bin"));
+    addDir(join(home, ".local", "share", "fnm", "current", "bin"));
+    addDir(env.NVM_BIN);
+    const nvmRoot = join(env.NVM_DIR?.trim() || join(home, ".nvm"), "versions", "node");
+    const nvmVersions = [...listDir(nvmRoot)].filter((v) => v.startsWith("v")).sort(compareVersionsDesc);
+    for (const version of nvmVersions) {
+      add(join(nvmRoot, version, "bin", "dws"));
+    }
   }
 
   const pathEnv = env.PATH ?? env.Path ?? "";
-  const sep = platform === "win32" ? ";" : delimiter;
+  const sep = isWin ? ";" : delimiter;
   for (const dir of pathEnv.split(sep)) {
-    const clean = dir.trim();
-    if (clean) add(join(clean, binName));
+    addDir(dir);
   }
 
   for (const candidate of candidates) {
@@ -194,11 +254,13 @@ export interface BuildDwsExecEnvOptions {
   readonly platform?: NodeJS.Platform;
   readonly home?: string;
   readonly execPath?: string;
+  /** Resolved `dws` binary path; its parent directory is included so sibling `node` resolves. */
+  readonly binaryPath?: string;
 }
 
 /**
  * Augments the child process environment so `dws` (including npm-wrapped `#!/usr/bin/env node`
- * scripts launched from macOS Finder with a minimal PATH) can always resolve `node` and `~/.local/bin`.
+ * scripts launched from macOS Finder or Windows GUI with a minimal PATH) can always resolve `node` and `~/.local/bin`.
  */
 export function buildDwsExecEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -225,14 +287,25 @@ export function buildDwsExecEnv(
     extras.push(clean);
   };
 
+  if (options.binaryPath && (options.binaryPath.includes("/") || options.binaryPath.includes("\\"))) {
+    push(dirname(options.binaryPath));
+  }
   if (execPath) push(dirname(execPath));
   push(join(home, ".local", "bin"));
   if (platform === "win32") {
-    if (baseEnv.LOCALAPPDATA) push(join(baseEnv.LOCALAPPDATA, "dws"));
+    if (baseEnv.LOCALAPPDATA) {
+      push(join(baseEnv.LOCALAPPDATA, "dws"));
+      push(join(baseEnv.LOCALAPPDATA, "pnpm"));
+    }
     if (baseEnv.APPDATA) push(join(baseEnv.APPDATA, "npm"));
+    push(join(home, ".volta", "bin"));
+    if (baseEnv.NVM_SYMLINK) push(baseEnv.NVM_SYMLINK);
   } else {
     push("/opt/homebrew/bin");
     push("/usr/local/bin");
+    push(join(home, ".volta", "bin"));
+    push(join(home, "Library", "pnpm"));
+    push(join(home, ".local", "share", "pnpm"));
   }
 
   return {
@@ -352,7 +425,9 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
           {
             timeout: timeoutMs,
             maxBuffer: MAX_EXEC_BUFFER_BYTES,
-            env: buildDwsExecEnv(),
+            env: buildDwsExecEnv(process.env, { binaryPath: bin }),
+            windowsHide: true,
+            ...(needsWindowsCmdShell(bin) ? { shell: true } : {}),
             ...(execOptions.cwd ? { cwd: execOptions.cwd } : {}),
             ...(execOptions.signal ? { signal: execOptions.signal } : {}),
           },
@@ -428,13 +503,22 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
         [
           process.env.DWS_BIN?.trim(),
           join(homedir(), ".local", "bin", process.platform === "win32" ? "dws.exe" : "dws"),
-          "/opt/homebrew/bin/dws",
-          "/usr/local/bin/dws",
+          ...(process.platform === "win32"
+            ? [
+                process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "dws", "dws.exe") : undefined,
+                process.env.APPDATA
+                  ? join(process.env.APPDATA, "npm", "node_modules", "dingtalk-workspace-cli", "vendor", "dws.exe")
+                  : undefined,
+                process.env.APPDATA ? join(process.env.APPDATA, "npm", "dws.cmd") : undefined,
+              ]
+            : ["/opt/homebrew/bin/dws", "/usr/local/bin/dws"]),
         ].find((p): p is string => Boolean(p && existsSync(p))) ??
         "dws";
       const child = spawn(bin, [...args], {
         stdio: ["pipe", "pipe", "pipe"],
-        env: buildDwsExecEnv(),
+        env: buildDwsExecEnv(process.env, { binaryPath: bin }),
+        windowsHide: true,
+        ...(needsWindowsCmdShell(bin) ? { shell: true } : {}),
         ...(spawnOptions.cwd ? { cwd: spawnOptions.cwd } : {}),
       });
 
@@ -511,7 +595,13 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
           execFile(
             bin,
             [...args],
-            { timeout: 300_000, maxBuffer: MAX_EXEC_BUFFER_BYTES, env: installEnv },
+            {
+              timeout: 300_000,
+              maxBuffer: MAX_EXEC_BUFFER_BYTES,
+              env: installEnv,
+              windowsHide: true,
+              ...(needsWindowsCmdShell(bin) ? { shell: true } : {}),
+            },
             (error, stdout, stderr) => {
               if (error) {
                 const detail = String(stderr ?? "").trim() || String(stdout ?? "").trim() || error.message;
@@ -533,8 +623,11 @@ export function createDwsRunner(options: CreateDwsRunnerOptions = {}): DwsRunner
 
       const candidates: Array<{ bin: string; args: readonly string[] }> = [];
       if (process.platform === "win32") {
+        const psExe = process.env.SystemRoot
+          ? join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+          : "powershell.exe";
         candidates.push({
-          bin: "powershell.exe",
+          bin: existsSync(psExe) ? psExe : "powershell.exe",
           args: [
             "-NoProfile",
             "-ExecutionPolicy",

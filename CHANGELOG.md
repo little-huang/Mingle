@@ -3,6 +3,15 @@
 Each version's section is its release notes, and what the update window shows.
 Releases are cut as described in [docs/releasing.md](docs/releasing.md).
 
+## 0.4.26
+
+- **修复钉钉个人号（DWS）连接与一键安装全链路（macOS / Windows / Linux）**：
+  - 安装或扫码登录失败不再被吞成笼统 500 内部错误，前端直接展示明确中文原因并写入完整日志，同时修复未装/未登录 DWS 时误弹 iMessage 报错的问题。
+  - 一键安装改用钉钉官方零依赖脚本（macOS/Linux `install.sh`、Windows PowerShell `install.ps1`，免 Homebrew / Node / 管理员权限，国内自动回退 Gitee），保留 npm 作为降级。
+  - 自动探测已有 `dws` 路径（覆盖 `~/.local/bin`、Homebrew、`nvm`、`fnm`、`volta`、`pnpm`、`mise`、`asdf` 及 Windows `%LOCALAPPDATA%\dws`、`%APPDATA%\npm`、Scoop），Windows 优先直连原生 `dws.exe`、兼容 `dws.cmd` 并全程 `windowsHide` 杜绝黑框闪烁。
+  - 启动 `dws` 时自动补齐 App 内置 Node 与目标二进制目录到子进程 `PATH`，修复访达/桌面启动报 `env: node: No such file or directory`，并修复 `dws contact user get-self` 解包漏层导致缺少 `openDingTalkId` 的问题。
+- 支持从 `v0.4.25` 自动增量更新（`.delta`）。
+
 ## 0.4.25
 
 - 新增 **Orca** 大脑引擎支持（覆盖本机 Orca 以及配对的远端电脑/服务器），可在新建或切换 Agent 引擎时直接选用，自动桥接远端回复且不泄露本机 `MINGLE_TOKEN`。
