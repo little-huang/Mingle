@@ -60,13 +60,30 @@ describe("a group that hears everything", () => {
     const r = await setup();
     r.channel.receive({ text: "shall we start at 8?", addressedToBot: false });
     await until(() => r.turns.length === 1);
-    expect(r.turns[0]?.input).toMatch(/^\[mingle\] Heard in c\w+: 1 message said there/);
+    expect(r.turns[0]?.input).toMatch(/^\[mingle\] Heard in c\w+ \(1 message, none addressed to you\)\n/);
     const chat = r.mingle.store.agentChats(r.agentId)[0]?.id as string;
     const conversations = (await r.admin("GET", `/v1/admin/agents/${r.agentId}/conversations`)).json as {
       chat: { id: string };
       listen: boolean | null;
     }[];
     expect(conversations.find((c) => c.chat.id === chat)?.listen).toBe(true);
+  });
+
+  it("lists every group with its settings for the agent's settings page", async () => {
+    const r = await setup();
+    const chat = await groupOf(r);
+    type Listed = { chat: { id: string; kind: string }; listen: boolean | null; hearing: unknown; latestAt: number };
+    const off = (await r.admin("GET", `/v1/admin/agents/${r.agentId}/groups`)).json as Listed[];
+    expect(off).toHaveLength(1);
+    expect(off[0]).toMatchObject({ chat: { id: chat, kind: "group" }, listen: false, hearing: null, botTurnLimit: 5 });
+    expect(off[0]?.latestAt).toBeGreaterThan(0);
+    await r.admin("PUT", `/v1/admin/agents/${r.agentId}/chats/${chat}/listen`, { listen: true });
+    await r.admin("POST", `/v1/admin/agents/${r.agentId}/chats/${chat}/aliases`, { alias: "Buddy" });
+    const on = (await r.admin("GET", `/v1/admin/agents/${r.agentId}/groups`)).json as Listed[];
+    expect(on[0]).toMatchObject({ listen: true, hearing: { pace: "auto", aliases: ["Buddy"], tier: null } });
+    // A group the owner turned away reaches nobody: it has nothing to set.
+    await r.admin("POST", `/v1/admin/agents/${r.agentId}/chats/${chat}/access`, { access: "blocked" });
+    expect((await r.admin("GET", `/v1/admin/agents/${r.agentId}/groups`)).json).toEqual([]);
   });
 
   it("does not hear a new group the owner has not let in", async () => {
@@ -104,7 +121,9 @@ describe("a group that hears everything", () => {
     });
     await until(() => r.turns.length === 1);
     const input = r.turns[0]?.input ?? "";
-    expect(input).toMatch(/^\[mingle\] Heard in c\w+: 2 messages said there, none addressed to you\./);
+    expect(input).toMatch(/^\[mingle\] Heard in c\w+ \(2 messages, none addressed to you\)\n/);
+    // One line of signal: the rules for what was heard are in the guide, not repeated each time.
+    expect(input).not.toContain("speak only when");
     expect(input).toContain("shall we start at 8?");
     expect(input).toContain("8 is early, 9?");
     // Said before the group was set to hear everything: not handed over.
@@ -139,7 +158,7 @@ describe("a group that hears everything", () => {
     await until(() => r.turns.length === 1);
     const input = r.turns[0]?.input ?? "";
     const hint =
-      /: 30 messages said there, none addressed to you\. 3 earlier messages are not shown: `message read c\w+ --before (m\w+)`\./.exec(
+      / \(30 messages, none addressed to you\) 3 earlier messages are not shown: `message read c\w+ --before (m\w+)`\./.exec(
         input,
       );
     expect(hint).not.toBeNull();
@@ -435,7 +454,7 @@ describe("a group that hears everything", () => {
       sender: { id: "u9", name: "Wang Fang", isBot: false },
     });
     await until(() => r.turns.length === 2, 5_000);
-    expect(r.turns[1]?.input).toContain("You are in a conversation here with");
+    expect(r.turns[1]?.input).toMatch(/in conversation with [^)]+\)/);
     // The owner adds and removes one name at a time, on the list as it is now: a name the agent added
     // since the console last looked is kept.
     const path = `/v1/admin/agents/${r.agentId}/chats/${chat}/aliases`;

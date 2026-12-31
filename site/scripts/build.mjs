@@ -10,6 +10,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { assetURL, releaseVersion, validateRelease } from "../../scripts/releases.ts";
+import { platformMark } from "../../web/src/marks.ts";
 import { copy } from "./copy.mjs";
 import { demo } from "./demo.mjs";
 import { harnesses } from "./harnesses.mjs";
@@ -61,24 +62,16 @@ const installSh = `curl -fsSL ${latest}/install.sh | sh`;
 const installPs = `irm ${latest}/install.ps1 | iex`;
 const fromSource = `git clone ${REPO}.git && cd Mingle\npnpm install && pnpm build\nnode dist/cli/main.js start`;
 
-// The chat apps' marks, taken from the console so the two never drift apart.
-const platformsSource = readFileSync(join(ROOT, "web/src/platforms.tsx"), "utf8");
-const marksSource = platformsSource
-  .slice(platformsSource.indexOf("const marks"), platformsSource.indexOf("export function PlatformIcon"))
-  .replace(/^const marks:[^=]+=/, "return");
-const marks = new Function(marksSource)();
+// The chat apps' marks: the console's own module, so the two never drift apart.
 const chatApps = ["wechat", "wecom", "feishu", "dingtalk", "qq", "slack", "discord", "telegram"];
 const platformOrder = [...chatApps, "github", "imessage"];
 const integrationSet = new Set(integrationOrder);
 const integrationPath = (key, id) => (key === "en" ? `/${id}/` : `/${key}/${id}/`);
 const slugPath = (key, slug) => (key === "en" ? `/${slug}/` : `/${key}/${slug}/`);
-const platformIcon = (id, size = 40) => {
-  const mark = marks[id];
-  const inner = mark.path
-    ? `<svg viewBox="0 0 24 24" width="58%" height="58%" fill="currentColor"><path d="${mark.path}"/></svg>`
-    : `<svg viewBox="${mark.svg.viewBox}" width="62%" height="62%">${mark.svg.body}</svg>`;
-  return `<span class="app-icon" style="--size:${size}px;background:${mark.color}" aria-hidden="true">${inner}</span>`;
-};
+let platformIcons = 0;
+// Each copy gets its own gradient ids (see platformMark).
+const platformIcon = (id, size = 40) =>
+  `<span class="app-icon" style="--size:${size}px" aria-hidden="true">${platformMark(id, `s${++platformIcons}`)}</span>`;
 
 const esc = (s) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const jsonLd = (data) =>
@@ -1307,7 +1300,7 @@ Key facts:
 - Latest release: ${releaseURL} (v${version})
 - Install on macOS or Linux: \`${installSh}\`
 - Install on Windows (PowerShell): \`${installPs}\`
-- Price: free. No account, no Mingle server, no telemetry.
+- Price: free. No account, no Mingle server in the path of your chats.
 - Contact: ${EMAIL}; bugs and questions go to ${REPO}/issues
 
 ## What it does
@@ -1333,10 +1326,11 @@ Build from source (Node.js 24, pnpm): \`git clone ${REPO}.git && cd Mingle && pn
 - \`mingle status\`: agents and their connections
 - \`mingle harnesses\`: harnesses installed on this computer
 - \`mingle agent create --name <n> --harness <id> [--model <m>] [--role <text> | --role-file <path>]\`
-- \`mingle connect <agent> telegram\`: bot token on standard input
+- \`mingle connect <agent> <platform>\`: keys as JSON on standard input (a Telegram bot token alone also works), or a QR code / device code shown in the terminal
+- \`mingle agent ...\`, \`mingle harness ...\`, \`mingle connections|reconnect|claim\`, \`mingle ssh ...\`: everything the console sets (brain, effort, environment variables, picture, group settings, access, retries, brains, chat apps, Remote SSH hosts); \`mingle <group> --help\` for exact usage
 - \`mingle handoff <agent>\`: hand the agent what another conversation knows, on standard input
 - \`mingle log\`: the end of Mingle's log, even when it is not running
-- Inside a session, agents use \`mingle message reply|send|read|search\`, \`mingle chat list|info\`, \`mingle contact list|info|name|link|note\`, \`mingle file get\`, \`mingle task create|list|update\`, \`mingle reminder set|list|snooze|cancel\` (\`set --every 5m --check <command>\` to wait for a change), and \`mingle manual\` for their full guide.
+- Inside a session, agents use \`mingle message reply|send|read|search\`, \`mingle chat list|info\`, \`mingle contact list|info|name|link|note\`, \`mingle file get\`, \`mingle task create|list|update\`, \`mingle reminder set|list|snooze|cancel\` (\`set --every 5m --check <command>\` to wait for a change), and \`mingle manual\` for their full guide. They can also change their own picture, name, group settings and access (\`mingle avatar\`, \`mingle agent info|rename\`, \`mingle chat listen|tier|stand-in|progress|bot-limit\`, \`mingle access\`, \`mingle message needs|retry|ignore\`) when the owner asks.
 - Add \`--json\` for machine-readable output.
 
 ## Integration guides
@@ -1430,7 +1424,7 @@ function llmsFull() {
 - **Install (macOS / Linux)**: \`${installSh}\`
 - **Install (Windows PowerShell)**: \`${installPs}\`
 - **Build from source (Node.js 24, pnpm)**: \`git clone ${REPO}.git && cd Mingle && pnpm install && pnpm build && node dist/cli/main.js start\`
-- **Pricing**: Free. Zero Mingle server, zero account, zero telemetry, zero model markup.
+- **Pricing**: Free. Zero Mingle server in the chat path, zero account, zero model markup.
 - **Contact**: ${EMAIL} · Issues: ${REPO}/issues
 
 ## Core architecture & security model
@@ -1480,6 +1474,7 @@ ${channelGuides}
 - \`mingle harnesses\`: list coding agent harnesses detected on this computer
 - \`mingle agent create --name <n> --harness <id> [--model <m>] [--role <text> | --role-file <path>]\`: create a new local agent
 - \`mingle connect <agent> <platform>\`: connect a channel (for token channels such as \`telegram\`, pass token on stdin)
+- \`mingle agent info|rename|avatar|harness|model|effort|tidy|ask-all|order|env\`, \`mingle chat listen|tier|stand-in|progress|bot-limit\`, \`mingle access list|allow|decline|revoke\`, \`mingle message needs|retry|ignore\`, \`mingle harnesses --all\`, \`mingle harness models|usage|install|upgrade|sign-in\`, \`mingle connections|reconnect|claim\`, \`mingle ssh list|config|add|install|reconnect|remove\`: the CLI covers everything the console sets; settings of one agent take \`--agent <agent>\` outside its session, and \`mingle <group> --help\` prints exact usage
 - \`mingle handoff <agent>\`: import context from another conversation via stdin
 - \`mingle log\`: inspect recent lines from \`~/.mingle/logs/mingle.log\`
 - **In-session agent commands**: \`mingle message reply|send|read|search\`, \`mingle chat list|info\`, \`mingle contact list|info|name|link|note\`, \`mingle file get\`, \`mingle task create|list|update\`, \`mingle reminder set|list|snooze|cancel\` (supports \`--every 5m --check <command>\` to run a local shell check and wake the agent only when output changes), \`mingle manual\`

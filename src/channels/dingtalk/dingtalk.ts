@@ -73,9 +73,65 @@ export interface DingtalkQuoteReply {
   readonly text: string;
   readonly atUserIds: readonly string[];
   readonly staffId?: string;
+  readonly refSender?: string;
 }
 
 export type DingtalkQuoteReplyFn = (input: DingtalkQuoteReply) => Promise<string | undefined>;
+
+const BOLD_WRAP_PAIRS: Readonly<Record<string, string>> = {
+  "「": "」",
+  "『": "』",
+  "（": "）",
+  "“": "”",
+  "‘": "’",
+  "【": "】",
+  "《": "》",
+  "(": ")",
+  '"': '"',
+  "'": "'",
+  "[": "]",
+};
+const IS_PUNCT_OR_SYM = /[\p{P}\p{S}]/u;
+const IS_WORD_CHAR = /[^\s\p{P}\p{S}]/u;
+
+/**
+ * Fix CommonMark flanking-delimiter breaks when `**` touches CJK/ASCII punctuation next to word chars
+ * (e.g. `的**「管理后台」**里` -> `的「**管理后台**」里`, `的**「A」和「B」**里` -> `的 **「A」和「B」** 里`),
+ * skipping fenced and inline code spans.
+ */
+export function fixDingtalkMarkdown(text: string): string {
+  if (!text || !text.includes("**")) return text;
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  for (let i = 0; i < parts.length; i += 2) {
+    const seg = parts[i];
+    if (!seg || !seg.includes("**")) continue;
+    parts[i] = seg.replace(/\*\*([^*\n]+?)\*\*/g, (match, inner: string, offset: number, full: string) => {
+      if (!inner.trim() || /^\s|\s$/.test(inner)) return match;
+      const prev = offset > 0 ? (full[offset - 1] ?? "") : "";
+      const next = offset + match.length < full.length ? (full[offset + match.length] ?? "") : "";
+      const first = inner[0] ?? "";
+      const last = inner[inner.length - 1] ?? "";
+      // Case 1: whole bold span is wrapped in one matching quote/bracket pair -> move quotes outside `**`.
+      const closer = BOLD_WRAP_PAIRS[first];
+      if (closer && last === closer && inner.length >= 3) {
+        const core = inner.slice(1, -1);
+        if (!core.includes(closer) && !/^\s|\s$/.test(core)) {
+          const coreFirst = core[0] ?? "";
+          const coreLast = core[core.length - 1] ?? "";
+          const padL = IS_PUNCT_OR_SYM.test(coreFirst) ? " " : "";
+          const padR = IS_PUNCT_OR_SYM.test(coreLast) ? " " : "";
+          return `${first}${padL}**${core}**${padR}${closer}`;
+        }
+      }
+      // Case 2: single-side or nested punctuation touching `**` with a word/CJK char outside -> pad outer space.
+      const needL = IS_PUNCT_OR_SYM.test(first) && IS_WORD_CHAR.test(prev);
+      const needR = IS_PUNCT_OR_SYM.test(last) && IS_WORD_CHAR.test(next);
+      if (!needL && !needR) return match;
+      return `${needL ? " " : ""}${match}${needR ? " " : ""}`;
+    });
+  }
+  return parts.join("");
+}
 
 /**
  * Native DingTalk group quote-reply via `dws chat message send-by-bot --reply --ref-sender`.
@@ -96,7 +152,7 @@ function createDwsQuoteReply(): DingtalkQuoteReplyFn {
       // like `@override` inside markdown replies are not falsely blocked.
       DWS_AT_GUARD: "off",
     };
-    let refSender = input.staffId ? staffToOpenId.get(input.staffId) : undefined;
+    let refSender = input.refSender || (input.staffId ? staffToOpenId.get(input.staffId) : undefined);
     if (!refSender) {
       try {
         const { stdout } = await run(
@@ -113,10 +169,7 @@ function createDwsQuoteReply(): DingtalkQuoteReplyFn {
           refSender = msg.senderOpenDingTalkId;
           if (input.staffId) {
             staffToOpenId.set(input.staffId, refSender);
-            if (staffToOpenId.size > 500) {
-              const oldest = staffToOpenId.keys().next().value;
-              if (oldest !== undefined) staffToOpenId.delete(oldest);
-            }
+            if (staffToOpenId.size > 500) staffToOpenId.delete(staffToOpenId.keys().next().value as string);
           }
         }
       } catch {
@@ -746,7 +799,7 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
             if (message.text) {
               const embedded = await embedImages(message.text, files);
               files = embedded.rest;
-              let text = embedded.text;
+              let text = fixDingtalkMarkdown(embedded.text);
               let mentions = message.mentions ?? [];
               const origin = message.replyTo ? origins.get(message.replyTo) : undefined;
               // Because group AI live cards are disabled, a group `reply` whose text omits @asker
@@ -779,6 +832,7 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
                   text: body,
                   atUserIds: ids,
                   ...(origin?.staffId ? { staffId: origin.staffId } : {}),
+                  ...(message.replyToSender ? { refSender: message.replyToSender } : {}),
                 }).catch(() => undefined);
                 if (qid) {
                   quotedOk = true;
@@ -824,10 +878,9 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
         },
 
         async startLive(chat: ChatRef, live: LiveOptions): Promise<LiveReply | undefined> {
-          // Group chats skip AI streaming cards because DingTalk renders card <a atId> mentions as
-          // non-clickable plain blue text without real notifications. Returning undefined keeps the
-          // native "🤔思考中" reaction while routing the final answer through real @-mention delivery
-          // with zero "已回复，见下方消息。" placeholder noise.
+          // DingTalk group AI cards only render non-clickable `<a atId="...">` text and leave
+          // orphaned "已回复，见下方消息。" cards when the agent sends real clickable @ mentions.
+          // Keep the "🤔思考中" reaction in groups and only open live AI cards in DMs.
           if (chat.kind !== "dm") return undefined;
           const outTrackId = `mingle_${randomUUID()}`;
           const origin = origins.get(live.replyTo);
@@ -877,13 +930,14 @@ export function dingtalkChannel(options: DingtalkOptions = {}): Channel {
             );
           return {
             update: async (markdown) => {
-              await stream(markdown, false).catch(() => {});
+              await stream(fixDingtalkMarkdown(markdown), false).catch(() => {});
             },
             finish: async (markdown, mentions) => {
               try {
-                const text = withMention(markdown);
+                const fixed = fixDingtalkMarkdown(markdown);
+                const text = withMention(fixed);
                 // A card can only @ whom it was delivered to (the asker); anyone else stays plain text.
-                const others = mentionSpots(markdown, mentions ?? []).some(
+                const others = mentionSpots(fixed, mentions ?? []).some(
                   (spot) => !atUserIds || !(spot.mention.id in atUserIds),
                 );
                 await stream(text, true);

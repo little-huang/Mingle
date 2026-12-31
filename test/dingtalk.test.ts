@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { InboundMessage, OnboardingEvent } from "../src/channels/channel.ts";
-import { dingtalkApi, dingtalkChannel, type StreamClientLike, toInbound } from "../src/channels/dingtalk/dingtalk.ts";
+import {
+  dingtalkApi,
+  dingtalkChannel,
+  fixDingtalkMarkdown,
+  type StreamClientLike,
+  toInbound,
+} from "../src/channels/dingtalk/dingtalk.ts";
 import { until } from "./helpers.ts";
 
 /** A fake DingTalk HTTP API: routes by path, records calls. */
@@ -362,15 +368,15 @@ describe("dingtalk connection", () => {
       emotionName: "🤔思考中",
     });
 
-    // Group chats skip AI progress cards (relying on the native 🤔思考中 reaction + real @-mention send).
+    // Group chats skip AI live cards so every reply goes through real clickable @ mentions
+    // without leaving orphaned "已回复，见下方消息。" cards; DMs still open a live AI card.
     const groupLive = await connection.startLive?.(
       { platformId: "cid1", kind: "group" },
       { replyTo: "msg1", initial: "**正在思考** · 0 秒" },
     );
     expect(groupLive).toBeUndefined();
-    expect(http.calls.find((c) => c.path === "/v1.0/card/instances/createAndDeliver")).toBeUndefined();
+    expect(http.calls.filter((c) => c.path === "/v1.0/card/instances/createAndDeliver")).toHaveLength(0);
 
-    // Direct messages keep AI streaming cards.
     const dmLive = await connection.startLive?.(
       { platformId: "staff1", kind: "dm" },
       { replyTo: "msg1", initial: "**正在思考** · 0 秒" },
@@ -543,8 +549,9 @@ describe("dingtalk connection", () => {
     expect(http.calls.filter((c) => c.path === "/v1.0/robot/groupMessages/send")).toHaveLength(2);
     expect(http.calls.filter((c) => c.path === "/v1.0/robot/oToMessages/batchSend")).toHaveLength(1);
 
-    // Group chats intentionally skip AI cards so all group @-mentions go through real SessionWebhook delivery.
-    expect(await connection.startLive?.(group, { replyTo: "msg1", initial: "…" })).toBeUndefined();
+    // Group chats skip AI live cards so replies always fall through to clickable @ mentions in send().
+    const live = await connection.startLive?.(group, { replyTo: "msg1", initial: "…" });
+    expect(live).toBeUndefined();
 
     // Group reply without explicit @ in text auto-prepends a real clickable @ of the asker.
     await connection.send({ chat: group, text: "收到，马上处理", replyTo: "msg1" });
@@ -652,6 +659,63 @@ describe("dingtalk connection", () => {
     const r2 = await connection.send({ chat: group, text: "收到，降级发", replyTo: "msg1" });
     expect(r2).toMatchObject({ kind: "sent", degraded: ["quote_dropped"] });
     expect(http.calls.filter((c) => c.path === "/robot/sendBySession")).toHaveLength(1);
+
+    // Bridged bot message (not in inbound `origins`): forwards explicit `replyToSender` to native quote-reply.
+    shouldSucceed = true;
+    const r3 = await connection.send({
+      chat: group,
+      text: "@李四 桥接消息已收到",
+      mentions: [{ id: "staff2", name: "李四" }],
+      replyTo: "msgBridgedBot==",
+      replyToSender: "DvkBotOpenId123456",
+    });
+    expect(r3).toEqual({ kind: "sent", platformId: "msgQuotedOk==", degraded: [] });
+    expect(quotedCalls[2]).toEqual({
+      robotCode: "ding1",
+      conversationId: "cid1",
+      replyTo: "msgBridgedBot==",
+      text: "@staff2 桥接消息已收到",
+      atUserIds: ["staff2"],
+      refSender: "DvkBotOpenId123456",
+    });
+    await connection.close();
+  });
+
+  it("normalizes CommonMark CJK punctuation adjacent to ** bold delimiters before sending to DingTalk", async () => {
+    expect(
+      fixDingtalkMarkdown(
+        "@霜降 是因为测试组织 4 的**「管理后台 → 插件管理」**里高德地图当前被设成了**「已为全体成员停用」**，所以隐藏了。",
+      ),
+    ).toBe(
+      "@霜降 是因为测试组织 4 的「**管理后台 → 插件管理**」里高德地图当前被设成了「**已为全体成员停用**」，所以隐藏了。",
+    );
+    expect(fixDingtalkMarkdown("的**「A」和「B」**里")).toBe("的 **「A」和「B」** 里");
+    expect(fixDingtalkMarkdown("已修复**「管理后台」权限**开关")).toBe("已修复 **「管理后台」权限**开关");
+    expect(fixDingtalkMarkdown("已达**100%**效果")).toBe("已达**100%** 效果");
+    expect(fixDingtalkMarkdown("已经**发到测试环境**了，`的**「代码」**里`")).toBe(
+      "已经**发到测试环境**了，`的**「代码」**里`",
+    );
+
+    const http = fakeHttp({
+      "/v1.0/oauth2/accessToken": () => ({ accessToken: "tok", expireIn: 7200 }),
+    });
+    const stream = fakeStream();
+    const connection = await dingtalkChannel({
+      api: dingtalkApi(http.fetchImpl),
+      createClient: () => stream.client,
+    }).connect(
+      { clientId: "ding1", clientSecret: "sec", name: "Alex" },
+      { onMessage: () => {}, onState: () => {}, onMembership: () => {} },
+    );
+    await connection.send({
+      chat: { platformId: "cid1", kind: "group" },
+      text: "测试的**「插件管理」**里被设为**「停用」**了",
+    });
+    const sent = http.calls.find((c) => c.path === "/v1.0/robot/groupMessages/send");
+    expect(sent).toBeDefined();
+    expect(JSON.parse((sent?.body as { msgParam: string } | undefined)?.msgParam ?? "{}").text).toBe(
+      "测试的「**插件管理**」里被设为「**停用**」了",
+    );
     await connection.close();
   });
 });

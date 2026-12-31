@@ -479,6 +479,11 @@ export class HearingBook {
     return pending.dueAt;
   }
 
+  /** How the stretch waiting in a chat is to be handed over, if one waits. */
+  lane(chatId: string): Lane | undefined {
+    return this.chats.get(chatId)?.pending?.lane;
+  }
+
   /** Drop what a chat was waiting to hand over (someone addressed the agent meanwhile). */
   drop(chatId: string): void {
     const chat = this.chats.get(chatId);

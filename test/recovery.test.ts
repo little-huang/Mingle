@@ -172,6 +172,18 @@ describe("waiting out a passing failure", () => {
     expect(holdUntil({ failure: "quota", resetsAt: now - 1 }, 2, now)).toBe(now + 30 * 60_000);
     expect(holdUntil({ failure: "quota" }, 10, now)).toBe(now + 3_600_000);
     expect(holdUntil({ failure: "quota" }, 24, now)).toBeUndefined();
+    // Transient proxy/location/network glitches wait with generous progressive backoff (6 retries across ~33m).
+    const loc = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+    expect(holdUntil({ failure: "unknown", reason: loc }, 0, now)).toBe(now + 15_000);
+    expect(holdUntil({ failure: "provider", reason: loc }, 1, now)).toBe(now + 45_000);
+    expect(holdUntil({ failure: "unknown", reason: "read ECONNRESET" }, 2, now)).toBe(now + 120_000);
+    expect(holdUntil({ failure: "unknown", reason: "HTTP 503 UNAVAILABLE" }, 3, now)).toBe(now + 300_000);
+    expect(holdUntil({ failure: "unknown", reason: loc }, 4, now)).toBe(now + 600_000);
+    expect(holdUntil({ failure: "unknown", reason: loc }, 5, now)).toBe(now + 900_000);
+    expect(holdUntil({ failure: "unknown", reason: loc }, 6, now)).toBeUndefined();
+    // Auth / quota / invalid-argument reasons never trigger transient retry.
+    expect(holdUntil({ failure: "auth", reason: loc }, 0, now)).toBeUndefined();
+    expect(holdUntil({ failure: "unknown", reason: "UNAUTHENTICATED: 401" }, 0, now)).toBeUndefined();
   });
 
   it("tells the person it will try again, and answers once the provider is back", async () => {
@@ -208,7 +220,8 @@ describe("waiting out a passing failure", () => {
     // Told in a message of its own (no live reply here), with the reset time.
     await until(() => channel.sent.length === 1);
     expect(channel.sent[0]?.text).toMatch(
-      /^Claude Code has used up its usage limit until \d\d:\d\d\. This message will wait and get a reply once it resets/,
+      // Near midnight the reset falls on the next day, and the time carries its date.
+      /^Claude Code has used up its usage limit until (\w{3} \d{1,2}, )?\d\d:\d\d\. This message will wait and get a reply once it resets/,
     );
     expect(mingle.store.waiting(agentId)[0]?.retryAt).toBe(resetsAt + 15_000);
 

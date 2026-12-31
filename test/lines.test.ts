@@ -8,7 +8,7 @@ import { Lines, MAX_LINES } from "../src/core/lines.ts";
 import { renderManual } from "../src/core/manual.ts";
 import { type Harness, type HarnessEvents, type OpenOptions, oarHarness } from "../src/harness/harness.ts";
 import { Store } from "../src/store/store.ts";
-import { messageIds, type Rig, rig, runCli, runCliNode, until } from "./helpers.ts";
+import { messageIds, nudged, type Rig, rig, runCli, runCliNode, until } from "./helpers.ts";
 
 /** Several things at once (docs/spec.md 4.13): lines beside the main session. */
 
@@ -26,6 +26,43 @@ const fromOf = (input: string) => input.match(/\[task=t\w+ from=(m\w+)/)?.[1] as
 const taskOf = (input: string) => input.match(/\[task=(t\w+)/)?.[1] as string;
 
 describe("lines", () => {
+  it("finishes the active turn and applies a new effort to the next session and parallel task", async () => {
+    const gate = Promise.withResolvers<void>();
+    const opened: (string | null)[] = [];
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) {
+          await runCli(env(t), ["task", "done", taskOf(t.input)], "Checked.");
+          return;
+        }
+        await gate.promise;
+        const id = messageIds(t.input)[0] as string;
+        await runCli(env(t), ["task", "run", "Check", "--from", id], "Check in parallel.");
+        await runCli(env(t), ["message", "reply", id], "Started.");
+      },
+      {
+        wrap: (h) => ({
+          ...h,
+          open: ({ effort, ...options }, events) => {
+            opened.push(effort ?? null);
+            return h.open(options, events);
+          },
+        }),
+      },
+    );
+    const { agentId, mingle, channel } = current;
+    channel.receive({ text: "Check this" });
+    try {
+      await until(() => current?.turns.length === 1);
+      await mingle.updateAgent(agentId, { effort: "high" });
+      expect(opened).toEqual([null]);
+    } finally {
+      gate.resolve();
+    }
+    await until(() => channel.sent.some((m) => m.text === "Started.") && opened.length >= 3);
+    expect(opened).toEqual([null, "high", "high"]);
+  });
+
   it("works on a long task beside the main session, answers in the chat, and takes follow-ups", async () => {
     const front: string[] = [];
     const line: string[] = [];
@@ -161,42 +198,48 @@ describe("lines", () => {
     expect(done.stderr + done.stdout).toContain("line_only");
   });
 
-  it("runs at most maxLines at once (default 50) and starts the next when one is free", async () => {
-    expect(MAX_LINES).toBe(50);
-    const cap = 3;
+  it("runs at most its limit of lines at once and starts the next when one is free", async () => {
     const gates: (() => void)[] = [];
     let running = 0;
     let most = 0;
-    current = await rig(
-      async (t) => {
-        if (isLine(t)) {
-          running++;
-          most = Math.max(most, running);
-          await new Promise<void>((r) => gates.push(r));
-          running--;
-          await runCli(env(t), ["task", "done", taskOf(t.input)], "done");
-          return;
-        }
-        for (const id of messageIds(t.input)) await runCli(env(t), ["task", "run", `Job ${id}`, "--from", id], "go");
-      },
-      { maxLines: cap },
-    );
+    current = await rig(async (t) => {
+      if (isLine(t)) {
+        running++;
+        most = Math.max(most, running);
+        await new Promise<void>((r) => gates.push(r));
+        running--;
+        await runCli(env(t), ["task", "done", taskOf(t.input)], "done");
+        return;
+      }
+      for (const id of messageIds(t.input)) await runCli(env(t), ["task", "run", `Job ${id}`, "--from", id], "go");
+    });
     const { channel, mingle, agentId } = current;
-    for (let i = 0; i < cap + 1; i++) {
+    // 32 by default; set lower here so the test stays small (docs/spec.md 4.13).
+    expect(mingle.agent(agentId).maxLines).toBe(MAX_LINES);
+    expect(MAX_LINES).toBe(32);
+    const LIMIT = 3;
+    mingle.setMaxLines(agentId, LIMIT);
+    for (let i = 0; i < LIMIT + 2; i++) {
       channel.receive({ text: `@Alex job ${i}`, chat: { platformId: `-3${i}`, kind: "group", name: `G${i}` } });
     }
-    // The main session may start the fourth in a later turn than the first three.
-    await until(() => gates.length === cap && mingle.store.activeLines(agentId).length === cap + 1);
+    // The main session may start the later ones in a later turn than the first three.
+    await until(() => gates.length === LIMIT && mingle.store.activeLines(agentId).length === LIMIT + 2);
     await new Promise((r) => setTimeout(r, 200));
-    expect(gates).toHaveLength(cap);
-    expect(mingle.store.activeLines(agentId).filter((t) => t.lineState === "queued")).toHaveLength(1);
+    expect(gates).toHaveLength(LIMIT);
+    expect(mingle.store.activeLines(agentId).filter((t) => t.lineState === "queued")).toHaveLength(2);
     gates.shift()?.();
-    await until(() => gates.length === cap);
-    // The fourth started once one finished; let the rest go.
+    await until(() => gates.length === LIMIT);
+    // The fourth started once one finished; raising the limit starts the fifth at once.
+    expect(mingle.store.activeLines(agentId).filter((t) => t.lineState === "queued")).toHaveLength(1);
+    mingle.setMaxLines(agentId, LIMIT + 1);
+    await until(() => gates.length === LIMIT + 1);
     expect(mingle.store.activeLines(agentId).filter((t) => t.lineState === "queued")).toHaveLength(0);
+    expect(() => mingle.setMaxLines(agentId, 0)).toThrow("max_lines_invalid");
+    expect(() => mingle.setMaxLines(agentId, 129)).toThrow("max_lines_invalid");
+    expect(() => mingle.setMaxLines(agentId, 2.5)).toThrow("max_lines_invalid");
     for (const open of gates.splice(0)) open();
     await until(() => mingle.store.activeLines(agentId).length === 0);
-    expect(most).toBe(cap);
+    expect(most).toBe(LIMIT + 1);
   });
 
   it("stops every line with /stop, one from the console, and carries on after a restart", async () => {
@@ -303,8 +346,9 @@ describe("lines", () => {
     channel.receive({ text: "@Alex quick", chat: group("q") });
     await until(() => channel.sent.some((m) => m.text === "Quick done."));
     await until(() => mingle.store.activeLines(agentId).length === 0);
-    for (let i = 0; i < cap; i++) channel.receive({ text: `@Alex slow ${i}`, chat: group(String(i)) });
-    await until(() => mingle.store.activeLines(agentId).filter((t) => t.lineState === "running").length === cap);
+    mingle.setMaxLines(agentId, 3);
+    for (let i = 0; i < 3; i++) channel.receive({ text: `@Alex slow ${i}`, chat: group(String(i)) });
+    await until(() => mingle.store.activeLines(agentId).filter((t) => t.lineState === "running").length === 3);
 
     // A follow-up to the finished work waits: every line is busy.
     const quick = channel.sent.find((m) => m.text === "Quick done.");
@@ -394,8 +438,9 @@ describe("lines", () => {
           id: "s1",
           resumed: false,
           deliver: async (text: string) => {
-            inputs.push(text);
             e.onTurnStarted();
+            if (nudged(text, () => e.onTurnEnded({ kind: "completed" }))) return { outcome: "prompted" as const };
+            inputs.push(text);
             return { outcome: "prompted" as const };
           },
           background: () => background,
@@ -523,9 +568,11 @@ describe("lines", () => {
         emit = (event) => observer({ agentPath: [], ...event });
         return () => {};
       },
-      deliver: async () => {
-        delivered++;
+      deliver: async (input: unknown) => {
         emit({ kind: "turn_started" });
+        if (nudged(input, () => emit({ kind: "turn_ended", outcome: { kind: "completed" } })))
+          return { landed: "prompted" as const };
+        delivered++;
         return { landed: "prompted" as const };
       },
       abort: async () => ({ kind: "accepted" as const }),
@@ -595,9 +642,11 @@ describe("lines", () => {
         emit = (event) => observer({ agentPath: [], ...event });
         return () => {};
       },
-      deliver: async () => {
-        delivered++;
+      deliver: async (input: unknown) => {
         emit({ kind: "turn_started" });
+        if (nudged(input, () => emit({ kind: "turn_ended", outcome: { kind: "completed" } })))
+          return { landed: "prompted" as const };
+        delivered++;
         return { landed: "prompted" as const };
       },
       abort: async () => ({ kind: "accepted" as const }),
@@ -658,8 +707,9 @@ describe("lines", () => {
           id: `s${n}`,
           resumed: n > 1,
           deliver: async (input: string) => {
-            delivered.push(input);
             e.onTurnStarted();
+            if (nudged(input, () => e.onTurnEnded({ kind: "completed" }))) return { outcome: "prompted" as const };
+            delivered.push(input);
             return { outcome: "prompted" as const };
           },
           abort: async () => false,
@@ -689,7 +739,8 @@ describe("lines", () => {
     });
     lines.start(task);
     await until(() => delivered.length === 1);
-    // Turn 1 ends -> rest() enters letGo(), which blocks on s1.dispose().
+    // Turn 1 ends waiting for an answer (`task wait`) -> rest() enters letGo(), which blocks on s1.dispose().
+    mingle.store.updateLine(task.id, { waitingFor: "Alice's answer" });
     events?.onTurnEnded({ kind: "completed" });
     // A follow-up arrives while s1.dispose() is still in flight, starting run 2.
     lines.wake(task.id, "follow-up");
@@ -738,8 +789,9 @@ describe("lines", () => {
               rejectedOnce = true;
               return { outcome: "rejected" as const, reason: "turn ending" };
             }
-            delivered.push(input);
             e.onTurnStarted();
+            if (nudged(input, () => e.onTurnEnded({ kind: "completed" }))) return { outcome: "prompted" as const };
+            delivered.push(input);
             return { outcome: "prompted" as const };
           },
           abort: async () => false,
@@ -796,8 +848,9 @@ describe("lines", () => {
           id: `s${resumes.length}`,
           resumed: Boolean(options.resume),
           deliver: async (input: string) => {
-            delivered.push(input);
             e.onTurnStarted();
+            if (nudged(input, () => e.onTurnEnded({ kind: "completed" }))) return { outcome: "prompted" as const };
+            delivered.push(input);
             return { outcome: "prompted" as const };
           },
           abort: async () => false,
@@ -1079,7 +1132,7 @@ describe("lines", () => {
       const version1 = Number(
         (store1.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
       );
-      expect(version1).toBeGreaterThanOrEqual(41);
+      expect(version1).toBeGreaterThanOrEqual(47);
       const agent = store1.createAgent({ name: "Alex", slug: "alex", harness: "antigravity", model: "gemini-pro" });
       const conn = store1.createConnection({ agentId: agent.id, platform: "telegram", secretRef: "s1" });
       const chat = store1.upsertChat({ connectionId: conn.id, platformId: "-100", kind: "group", name: "Team" });
@@ -1120,5 +1173,198 @@ describe("lines", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("hands a reply to a progress card, or to the agent's acknowledgement, to the line it is about (MING-301)", async () => {
+    const front: string[] = [];
+    const line: string[] = [];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let task = "";
+    current = await rig(
+      async (t) => {
+        if (isLine(t)) {
+          line.push(t.input);
+          if (t.input.includes("[task=")) {
+            task = taskOf(t.input);
+            await runCli(env(t), ["message", "reply", fromOf(t.input)], "Need credentials.");
+          } else if (t.input.includes("use this token")) {
+            // Waits on something outside, its progress card still open.
+            await gate;
+            await runCli(env(t), ["message", "reply", messageIds(t.input)[0] as string], "Pushed.");
+          } else await runCli(env(t), ["message", "reply", messageIds(t.input)[0] as string], "Noted.");
+          return;
+        }
+        front.push(t.input);
+        for (const id of messageIds(t.input)) {
+          await runCli(env(t), ["task", "run", "Push image", "--from", id], "Build and push.");
+          await runCli(env(t), ["message", "reply", id], "Started.");
+        }
+      },
+      { live: true },
+    );
+    const { mingle, channel, agentId } = current;
+    const dm = { platformId: "dm-u1", kind: "dm" as const, name: "Zhang San" };
+
+    channel.receive({ chat: dm, text: "Push image" });
+    const askId = await until(
+      () =>
+        task &&
+        (channel.sent.find((m) => m.text === "Need credentials.")?.platformId ??
+          channel.lives.find((l) => l.final === "Need credentials.")?.platformId),
+    );
+    await until(() => mingle.store.taskById(task)?.lineState === "idle" && !mingle.runtime(agentId)?.busy);
+    const fronted = front.length;
+
+    // A follow-up goes to the line, which shows its progress in a card of its own while it waits.
+    const follow = channel.receive({ chat: dm, text: "use this token", replyTo: askId });
+    const card = await until(() => channel.lives.find((l) => l.replyTo === follow.platformId));
+    await until(() => line.some((i) => i.includes("use this token")));
+
+    // A reply to that card while it still shows progress: Mingle never stored it, yet it reaches the line.
+    const objection = channel.receive({
+      chat: dm,
+      text: "I object, are you still on the permissions?",
+      replyTo: card.platformId,
+    });
+    const chat = mingle.store.agentChats(agentId).find((c) => c.platformId === dm.platformId);
+    const stored = await until(() => chat && mingle.store.messageByPlatformId(chat.id, objection.platformId));
+    await until(() => mingle.store.message(stored.id)?.lineTaskId === task);
+    release();
+    await until(() => card.final === "Pushed.");
+    await until(() => line.some((i) => i.includes("I object")));
+
+    // The main session's acknowledgement (in the card or as a message of its own) belongs to no line:
+    // a reply to it, once the line is done waiting, wakes that line again rather than the main session.
+    const started = await until(
+      () =>
+        channel.lives.find((l) => l.final === "Started.")?.platformId ??
+        channel.sent.find((m) => m.text === "Started.")?.platformId,
+    );
+    await until(() => mingle.store.taskById(task)?.lineState === "idle");
+    channel.receive({ chat: dm, text: "and tag it latest", replyTo: started });
+    await until(() => line.some((i) => i.includes("and tag it latest")));
+    expect(front.slice(fronted).join("\n")).not.toMatch(/I object|and tag it latest/);
+  });
+
+  it("hands a reply deeper in a direct chat's reply thread to the line its root started (MING-301)", async () => {
+    const front: string[] = [];
+    const line: string[] = [];
+    let task = "";
+    current = await rig(async (t) => {
+      if (isLine(t)) {
+        line.push(t.input);
+        if (t.input.includes("[task=")) {
+          task = taskOf(t.input);
+          await runCli(env(t), ["task", "done", task], "Done.");
+        } else await runCli(env(t), ["message", "reply", messageIds(t.input)[0] as string], "Got it.");
+        return;
+      }
+      front.push(t.input);
+      for (const id of messageIds(t.input)) {
+        if (t.input.includes("Push image")) {
+          await runCli(env(t), ["task", "run", "Push image", "--from", id], "Build and push.");
+        }
+        await runCli(env(t), ["message", "reply", id], "OK.");
+      }
+    });
+    const { mingle, channel, agentId } = current;
+    const dm = { platformId: "dm-u1", kind: "dm" as const, name: "Zhang San" };
+
+    const root = channel.receive({ chat: dm, text: "Push image" });
+    await until(() => task && mingle.store.task(agentId, task)?.status === "done" && !mingle.runtime(agentId)?.busy);
+    // Something unrelated in the same chat, answered by the main session.
+    const aside = channel.receive({ chat: dm, text: "what's the weather?" });
+    await until(() => front.some((i) => i.includes("weather")) && !mingle.runtime(agentId)?.busy);
+
+    // In the root's thread, replying to a message that is not the line's own (Feishu's parent_id),
+    // and to one Mingle never saw: the thread's root still names the work.
+    channel.receive({
+      chat: dm,
+      text: "the push failed again",
+      replyTo: aside.platformId,
+      threadRootId: root.platformId,
+    });
+    await until(() => line.some((i) => i.includes("the push failed again")));
+    channel.receive({ chat: dm, text: "still failing", replyTo: "unknown-1", threadRootId: root.platformId });
+    await until(() => line.some((i) => i.includes("still failing")));
+    expect(mingle.store.task(agentId, task)?.status).toBe("in_progress");
+    expect(front.join("\n")).not.toMatch(/push failed again|still failing/);
+  });
+
+  it("auto-retries a line on transient location/network failures with backoff, then fails once retries exhaust", async () => {
+    current = await rig(async () => {});
+    const { channel, mingle, agentId } = current;
+    channel.receive({ text: "@Alex run job" });
+    await until(() => mingle.store.agentChats(agentId).length > 0);
+    const chat = mingle.store.agentChats(agentId)[0];
+    const fromMessage = mingle.store.chatMessages(chat?.id as string, 1)[0]?.id as string;
+
+    const notes: string[] = [];
+    const logs: string[] = [];
+    const delivered: string[] = [];
+    let events: HarnessEvents | undefined;
+    const harness: Harness = {
+      available: async () => [],
+      open: async (_o, e) => {
+        events = e;
+        return {
+          id: "s-retry",
+          resumed: true,
+          deliver: async (text) => {
+            delivered.push(text);
+            return { outcome: "prompted" };
+          },
+          abort: async () => false,
+          dispose: async () => {},
+        };
+      },
+    };
+    const lines = new Lines({
+      store: mingle.store,
+      harness,
+      dir: (_a, t) => join(current?.home as string, "lines-retry", t.id),
+      manual: () => "",
+      env: () => ({}),
+      agentEnv: () => undefined,
+      note: (_a, body) => notes.push(body),
+      unanswered: () => [],
+      paused: () => false,
+      log: (l) => logs.push(l),
+      transientRetryMs: [15, 25],
+    });
+
+    const task = mingle.store.createLineTask({
+      agentId,
+      title: "Flaky network job",
+      fromMessage,
+      fromChat: chat?.id as string,
+      brief: "do work",
+    });
+    lines.start(task);
+    await until(() => delivered.length === 1);
+
+    // 1st transient location failure -> auto-retries after backoff
+    const locErr = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+    events?.onTurnEnded({ kind: "failed", failure: "unknown", reason: locErr });
+    await until(() => delivered.length === 2);
+    expect(delivered[1]).toContain("自动续跑（第 1/2 次）");
+    expect(notes).toHaveLength(0);
+
+    // 2nd transient network failure -> auto-retries after backoff
+    events?.onTurnEnded({ kind: "failed", failure: "provider", reason: "read ECONNRESET" });
+    await until(() => delivered.length === 3);
+    expect(delivered[2]).toContain("自动续跑（第 2/2 次）");
+    expect(notes).toHaveLength(0);
+
+    // 3rd transient failure exceeds 2-retry budget -> falls through to error & notifies main
+    events?.onTurnEnded({ kind: "failed", failure: "unknown", reason: locErr });
+    await until(() => mingle.store.taskById(task.id)?.lineState === "error");
+    expect(mingle.store.taskById(task.id)?.lineError).toContain("User location is not supported");
+    expect(notes.some((n) => n.includes(task.id))).toBe(true);
+    expect(logs.filter((l) => l.includes("retrying in"))).toHaveLength(2);
+    await lines.close();
   });
 });

@@ -10,6 +10,7 @@ import type {
   ChannelConnection,
   ChannelEvents,
   ChatRef,
+  Credentials,
   InboundMessage,
   LiveOptions,
   OutboundMessage,
@@ -75,7 +76,14 @@ export class FakeChannel implements Channel {
   closes = 0;
   /** The next this many connect attempts throw, as when the network is down. */
   connectFailures = 0;
+  /**
+   * Each file goes out as a message of its own after the text, as on Feishu: the send reports the
+   * text's ID and all of them (`SendResult.platformIds`).
+   */
+  filesApart = false;
   private events: ChannelEvents | undefined;
+  /** Every live connection's events, by its bot ID: one app can run several of this computer's bots. */
+  readonly bots = new Map<string, ChannelEvents>();
   private seq = 1000;
 
   /** What binding the bot hands out; QQ issues a new secret on every scan. */
@@ -83,11 +91,13 @@ export class FakeChannel implements Channel {
   /** The credentials of the latest connect attempt. */
   lastCredentials: unknown;
 
-  async *onboard() {
+  async *onboard(given?: Credentials) {
+    // A test can connect another bot by naming it in the credentials.
+    const other = given?.bot ? { id: given.bot, name: given.botName ?? given.bot } : undefined;
     yield {
       kind: "succeeded" as const,
-      credentials: this.onboardCredentials,
-      bot: { id: "bot1", name: "@alex_bot" },
+      credentials: other ? { ...given } : this.onboardCredentials,
+      bot: other ?? { id: "bot1", name: "@alex_bot" },
       ...(this.onboardOwner ? { ownerId: this.onboardOwner } : {}),
     };
   }
@@ -100,9 +110,12 @@ export class FakeChannel implements Channel {
       throw new Error("fixture network down");
     }
     this.events = events;
+    const given = credentials as Credentials | undefined;
+    const bot = given?.bot ? { id: given.bot, name: given.botName ?? given.bot } : { id: "bot1", name: "@alex_bot" };
+    this.bots.set(bot.id, events);
     const channel = this;
     return {
-      bot: { id: "bot1", name: "@alex_bot" },
+      bot,
       capabilities: () => ({
         quoteReply: true,
         reactions: true,
@@ -116,6 +129,10 @@ export class FakeChannel implements Channel {
       send: async (message) => {
         const platformId = String(this.seq++);
         this.sent.push({ ...message, platformId });
+        const apart =
+          this.filesApart && message.files?.length
+            ? [...(message.text ? [platformId] : []), ...message.files.map(() => String(this.seq++))]
+            : undefined;
         const byUser = this.opensDirect === "user" && message.chat.platformId.startsWith("user:");
         const thread =
           this.threads && message.inThread && message.replyTo && message.chat.kind === "group"
@@ -128,7 +145,8 @@ export class FakeChannel implements Channel {
             : undefined;
         return {
           kind: "sent",
-          platformId,
+          platformId: apart?.[0] ?? platformId,
+          ...(apart && apart.length > 1 ? { platformIds: apart } : {}),
           ...(byUser ? { chat: `dm-${message.chat.platformId.slice(5)}` } : {}),
           ...(thread ? { thread } : {}),
         };
@@ -170,6 +188,7 @@ export class FakeChannel implements Channel {
               };
               this.lives.push(record);
               return {
+                platformId,
                 update: async (markdown: string) => {
                   record.updates.push(markdown);
                 },
@@ -203,6 +222,26 @@ export class FakeChannel implements Channel {
   /** The bot was added to a group, as the platform reports it. */
   joined(chat: ChatRef): void {
     this.events?.onMembership({ chat, joined: true });
+  }
+
+  /** The ID the next message will have. */
+  nextId(): string {
+    return String(this.seq);
+  }
+
+  /** Deliver a message to one bot of several, as if it arrived from the platform. */
+  receiveBy(botId: string, partial: Partial<InboundMessage> & { text: string }): InboundMessage {
+    const message: InboundMessage = {
+      platformId: partial.platformId ?? String(this.seq++),
+      chat: { platformId: "-100", kind: "group", name: "Weekend hikes" },
+      sender: { id: "u1", name: "Zhang San", isBot: false },
+      attachments: [],
+      addressedToBot: true,
+      sentAt: Date.now(),
+      ...partial,
+    };
+    this.bots.get(botId)?.onMessage(message);
+    return message;
   }
 
   /** Deliver a message as if it arrived from the platform. */
@@ -455,4 +494,16 @@ export function driveInbound(store: Store, id: string, state: InboundState): voi
   for (const event of path[state]) {
     if (store.moveInbound([id], event).length !== 1) throw new Error(`${id} could not ${event}`);
   }
+}
+
+/**
+ * A line told to carry on after it stopped short (docs/spec.md 4.13 "等回复与已暂停"). Fake
+ * harnesses that drive turns by hand use this to end such a turn at once, as a line with nothing
+ * more to do would: the line then rests as before.
+ */
+export function nudged(input: unknown, end: () => void): boolean {
+  const text = typeof input === "string" ? input : JSON.stringify(input);
+  if (!text?.includes("[mingle] Your turn ended")) return false;
+  setTimeout(end, 0);
+  return true;
 }

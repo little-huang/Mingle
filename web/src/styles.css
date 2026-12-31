@@ -262,6 +262,16 @@ select {
   animation: rise 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
+/* Back from a task to the message it was started from: marked for a moment, then quiet again. */
+[data-message] {
+  border-radius: var(--radius-small);
+  transition: background-color 600ms cubic-bezier(0.2, 0, 0, 1);
+}
+[data-message].revealed {
+  background-color: var(--accent-tint);
+  transition-duration: 120ms;
+}
+
 .agent-drag-sliding {
   transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
   will-change: transform;

@@ -23,13 +23,14 @@ import {
   userShellEnvironment,
 } from "@botiverse/oar";
 import { MingleError } from "../core/errors.ts";
+import { harnessIcon } from "./icons.ts";
 import { orcaHarness } from "./orca.ts";
 
 export interface HarnessInfo {
   readonly id: string;
   readonly name: string;
   readonly version?: string;
-  /** SVG data URLs of the harness's mark, from OAR's offline brand set. */
+  /** SVG data URLs of the harness's mark: Mingle's own (icons.ts), else OAR's offline brand set. */
   readonly icon?: { readonly light: string; readonly dark: string };
   /** Listed but cannot serve Mingle: what is missing and the next step. */
   readonly disabled?: { readonly code: string; readonly reason: string };
@@ -43,6 +44,7 @@ export interface ModelInfo {
   readonly name: string;
   /** The model the harness uses when none is chosen, where it says so. */
   readonly isDefault?: boolean;
+  readonly effortLevels?: readonly string[];
   readonly provider?: string;
   /** Listed, but the harness refuses it as it is (often: the CLI needs an upgrade). */
   readonly disabled?: string;
@@ -56,6 +58,7 @@ export type ModelList =
 export interface OpenOptions {
   readonly harness: string;
   readonly model?: string | null;
+  readonly effort?: string | null;
   readonly cwd: string;
   /** Previous session id. When the harness no longer has it, a fresh session opens instead. */
   readonly resume?: string | null;
@@ -101,6 +104,25 @@ export function failureOf(error: unknown): Failure {
   return "unknown";
 }
 
+const TRANSIENT_ERROR_RE =
+  /User location is not supported|FAILED_PRECONDITION|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket\s+hang\s+up|connection\s+reset|unexpected\s+EOF|\bEOF\b|TLS|SSL_ERROR|fetch\s+failed|network\s+error|stream\s+reading\s+error|temporarily\s+unavailable|\bUNAVAILABLE\b|\bDEADLINE_EXCEEDED\b|\b50[234]\b|bad\s+gateway|gateway\s+timeout|service\s+unavailable/i;
+const FATAL_ERROR_RE =
+  /RESOURCE_EXHAUSTED|quota|rate\s*limit|too\s+many\s+requests|\b429\b|UNAUTHENTICATED|PERMISSION_DENIED|invalid_grant|API_KEY_INVALID|\b401\b|\b403\b|billing|context\s+length|token\s+budget|INVALID_ARGUMENT/i;
+
+/** Whether an upstream error message represents a transient proxy/location/network glitch worth retrying. */
+export function isTransientErrorReason(reason: string | undefined | null): boolean {
+  if (!reason) return false;
+  return !FATAL_ERROR_RE.test(reason) && TRANSIENT_ERROR_RE.test(reason);
+}
+
+/** Whether a turn that did no tool/reasoning work emitted only a synthetic transient error banner (e.g. agy `⚠ FAILED_PRECONDITION ...`). */
+export function isTransientErrorBanner(text: string | undefined | null): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (!trimmed.startsWith("⚠") && !/^(?:error\b|failed_precondition\b)/i.test(trimmed)) return false;
+  return isTransientErrorReason(trimmed);
+}
+
 export interface TurnEnd {
   readonly kind: string;
   readonly reason?: string;
@@ -124,8 +146,13 @@ export interface HarnessEvents {
    */
   onTurnStarted(self?: boolean): void;
   onTurnEnded(outcome: TurnEnd): void;
-  /** Something visible happened inside a turn: reasoning, text, or a tool call. */
-  onActivity(kind: "thinking" | "tool", detail?: string): void;
+  /**
+   * Something visible happened inside a turn: reasoning, text, or a tool call (its name, and its
+   * input where the harness gives it when the call starts).
+   */
+  onActivity(kind: "thinking" | "tool", detail?: string, input?: string): void;
+  /** The root agent's tool call got its input after it started (it streams in on some harnesses). */
+  onToolInput?(tool: string, input: string): void;
   /** The root agent finished a tool call: its name and, where the harness reports it, its input. */
   onAction?(tool: string, input?: string): void;
   /** What the turn that just ended cost, once the harness reports it. */
@@ -559,8 +586,9 @@ export function oarHarness(
         : (runtime as { vendorVersion?: () => string | undefined }).vendorVersion?.();
     const version = /\d+(?:\.\d+)+/.exec(reported ?? "")?.[0];
     const brand = runtime.brand;
-    const light = brand ? runtimeBrandIcon(brand, "light") : null;
-    const dark = brand ? runtimeBrandIcon(brand, "dark") : null;
+    const own = harnessIcon(id);
+    const light = own?.light ?? (brand ? runtimeBrandIcon(brand, "light") : null);
+    const dark = own?.dark ?? (brand ? runtimeBrandIcon(brand, "dark") : null);
     return {
       id,
       name: brand?.name ?? id,
@@ -780,6 +808,7 @@ export function oarHarness(
           id: m.id,
           name: m.displayName ?? m.id,
           ...(m.default ? { isDefault: true } : {}),
+          ...(m.effortLevels?.length ? { effortLevels: m.effortLevels } : {}),
           ...(m.provider ? { provider: m.provider.displayName ?? m.provider.id } : {}),
           ...(m.disabled ? { disabled: m.disabled.reason } : {}),
         })),
@@ -805,6 +834,7 @@ export function oarHarness(
         ...(canAppend ? { appendSystemPrompt: instructions } : {}),
         ...(canEnv ? { env: options.env } : {}),
         ...(options.model ? { model: options.model } : {}),
+        ...(options.effort ? { effort: options.effort } : {}),
       };
       let session: Session;
       let resumed = false;
@@ -841,6 +871,10 @@ export function oarHarness(
       let turn: "prompted" | "self" | undefined;
       /** The open turn showed the model working: reasoning, text or a tool call. */
       let worked = false;
+      /** Whether the open turn ran a tool or emitted reasoning (distinguishes real work from a bare error banner). */
+      let sawToolOrReasoning = false;
+      /** Leading text emitted during the open turn when no tool/reasoning has appeared yet. */
+      let turnText = "";
       /** Mingle itself closed the session: its exit event is expected, not a crash. */
       let disposed = false;
       /** Tasks running beside the turns, which an abort of the turn leaves running. */
@@ -909,7 +943,10 @@ export function oarHarness(
             break;
           case "tool_call_input": {
             const call = calls.get(event.callId);
-            if (call) calls.set(event.callId, { ...call, input: event.input });
+            if (call) {
+              calls.set(event.callId, { ...call, input: event.input });
+              if (event.input) events.onToolInput?.(call.tool, event.input);
+            }
             break;
           }
           case "tool_call_ended": {
@@ -928,10 +965,19 @@ export function oarHarness(
           events.onTurnStarted(true);
         }
         if (work) worked = true;
+        if (event.kind === "tool_call_started" || event.kind === "reasoning") {
+          sawToolOrReasoning = true;
+          turnText = "";
+        } else if (event.kind === "text_delta" && !sawToolOrReasoning && turnText.length < 1024) {
+          const chunk = (event as { text?: string; delta?: string }).text ?? (event as { delta?: string }).delta ?? "";
+          if (chunk) turnText += chunk;
+        }
         switch (event.kind) {
           case "turn_started":
             turn = "prompted";
             worked = false;
+            sawToolOrReasoning = false;
+            turnText = "";
             turnBase = totals();
             events.onTurnStarted();
             break;
@@ -942,16 +988,26 @@ export function oarHarness(
               const self = !event.inputId;
               turn = self ? "self" : "prompted";
               worked = false;
+              sawToolOrReasoning = false;
+              turnText = "";
               turnBase = totals();
               events.onTurnStarted(self);
             }
             break;
           case "turn_ended": {
             const empty = turn === "prompted" && !worked;
+            const syntheticTransient =
+              !sawToolOrReasoning && isTransientErrorBanner(turnText) ? turnText.trim() : undefined;
             turn = undefined;
+            sawToolOrReasoning = false;
+            turnText = "";
             // Report before onTurnEnded can deliver another input or reopen the session.
             reportTurnUsage();
             const outcome = event.outcome as { kind: string; reason?: string; failure?: Failure; resetsAt?: string };
+            if (outcome.kind === "completed" && syntheticTransient) {
+              events.onTurnEnded({ kind: "failed", failure: "provider", reason: syntheticTransient });
+              break;
+            }
             const resetsAt = outcome.resetsAt ? Date.parse(outcome.resetsAt) : Number.NaN;
             events.onTurnEnded({
               kind: outcome.kind,
@@ -966,7 +1022,7 @@ export function oarHarness(
             events.onCompaction?.(event.outcome, event.trigger, event.reason);
             break;
           case "tool_call_started":
-            events.onActivity("tool", (event as { tool?: string }).tool);
+            events.onActivity("tool", event.tool, event.input);
             break;
           case "reasoning":
           case "text_delta":

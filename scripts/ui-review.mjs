@@ -21,6 +21,8 @@ const OUT = resolve(".ui-review");
 const PORT = 7490 + Math.floor(Math.random() * 100);
 // Desktop Chrome will not lay out narrower than 500 px, so smaller widths only crop the image.
 const WIDTHS = (process.env.WIDTHS ?? "1440,1024,760,560").split(",").map(Number);
+// Taller windows show what sits below the fold (the right panel's tasks): HEIGHT=2600.
+const HEIGHT = Number(process.env.HEIGHT) || 1600;
 const CONCURRENCY = Math.max(1, Math.min(4, Number(process.env.UI_CONCURRENCY) || 4));
 const LOCALES = ["en-US", "zh-CN"];
 
@@ -141,6 +143,8 @@ try {
     now,
     now,
   );
+  // Handles mentions of the owner (docs/spec.md 4.2 "替我处理"): on, with the long labels showing.
+  insert("UPDATE chats SET stand_in = 1, stand_in_wait_ms = 600000, stand_in_mode = 'answer' WHERE id = 'c1'");
   insert(
     "INSERT INTO chats (id, connection_id, platform_id, kind, name, created_at, updated_at) VALUES ('c2','n1','7','dm','Zhang San',?,?)",
     now,
@@ -253,6 +257,80 @@ try {
     "c12",
     3_000_000,
     "Winter last bus 17:30 from the north gate; summer 19:00. Source: the park's notice board, checked today.",
+  );
+  // Work that stopped with an error, with a title long enough to wrap beside its status in the panel.
+  line(
+    "t8",
+    "拉取竞品公开 Release 数据，对比近三个月的发版节奏并整理成表格发回群里",
+    "error",
+    "in_progress",
+    "m03",
+    "c2",
+    1_800_000,
+  );
+  insert(
+    "UPDATE tasks SET line_error = ? WHERE id = 't8'",
+    "The GitHub API rate limit was reached (403). It resets at 15:00; try again after that.",
+  );
+  // Resting unfinished (docs/spec.md 4.13 "等回复与已暂停"): one waiting for the answer it asked
+  // for, with a long reason; one that stopped short after saying it was on it, which reads as paused.
+  line(
+    "t9",
+    "创建飞书 CRM 多维表格：客户、商机、跟进记录三张表和销售漏斗仪表盘",
+    "idle",
+    "in_progress",
+    "m01",
+    "c1",
+    900_000,
+  );
+  insert(
+    "UPDATE tasks SET waiting_for = ?, progress = ? WHERE id = 't9'",
+    "张云杨在飞书开放平台审批应用的 43 项权限（多维表格读写、通讯录只读、消息发送），审批后回复确认",
+    "已列出需要的权限并发给张云杨审批",
+  );
+  line(
+    "t10",
+    "Set up the CRM base with tables, views, a form and a dashboard",
+    "idle",
+    "in_progress",
+    "m03",
+    "c2",
+    1_200_000,
+  );
+  insert(
+    "UPDATE tasks SET progress = ? WHERE id = 't10'",
+    "Got it, permissions are confirmed. Checking what is in effect and creating the CRM base now, then the tables, views and dashboard.",
+  );
+  // The steps each took (docs/spec.md 4.13 "任务详情"), with a long command and an unknown tool.
+  const steps = (id, ago, list) =>
+    insert(
+      "UPDATE tasks SET actions = ? WHERE id = ?",
+      JSON.stringify(list.map(([tool, detail], i) => ({ at: now - ago + i * 40_000, tool, detail }))),
+      id,
+    );
+  steps("t5", 700_000, [
+    ["WebSearch", "香山北线 公交 末班车 冬季 时刻表"],
+    ["WebFetch", "https://www.bjbus.com/home/fun_news_detail.php?uNewsCode=00003389&uNewsType=1"],
+    ["Read", "/Users/alex/.mingle/lines/alex/t5/notes/routes-2026-winter-comparison-draft-v2.md"],
+    [
+      "Bash",
+      'curl -sL "https://example.com/xishan/elevation.gpx" -o xishan.gpx && python3 parse_gpx.py xishan.gpx --summary --units metric',
+    ],
+    ["Edit", "routes.md"],
+    ["Bash", "\"$MINGLE_CLI\" message send <<'MSG'"],
+  ]);
+  steps("t7", 3_000_000, [
+    ["WebSearch", "Xiangshan park north gate bus timetable winter"],
+    ["WebFetch", "https://www.xiangshanpark.com.cn/notice/bus"],
+    ["mcp__browser__screenshot", "notice board"],
+  ]);
+  steps("t8", 1_800_000, [
+    ["Bash", "gh api repos/example/app/releases --paginate --jq '.[].published_at'"],
+    ["Bash", "gh api repos/example/app/releases --paginate --jq '.[].published_at'"],
+  ]);
+  insert(
+    "UPDATE tasks SET owner_tells = ? WHERE id = 't5'",
+    JSON.stringify([{ at: now - 300_000, text: "公交时间以公园官网为准，别用第三方网站的。" }]),
   );
   insert(
     "INSERT INTO reminders (id, agent_id, body, rule, timezone, next_fire_at, created_at) VALUES ('r1', ?, '在群里提醒周六 7:30 香山公园北门集合，并确认人数', 'once', 'Asia/Shanghai', ?, ?)",
@@ -423,6 +501,13 @@ try {
     now,
     now,
   );
+  // A WeChat group: the app sends the bot only what @s it, so handling mentions of the owner is greyed out.
+  insert(
+    "INSERT INTO chats (id, connection_id, platform_id, kind, name, access, created_at, updated_at) VALUES ('c20','n11','g1@chatroom','group','家里人 · 周末一起去爬山吃饭的那个群',?,?,?)",
+    "allowed",
+    now,
+    now,
+  );
   const wechatMsg = (id, chat, sender, body, ago) =>
     insert(
       "INSERT INTO messages (id, chat_id, direction, platform_id, sender_id, sender_name, body, triggers, state, created_at) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)",
@@ -573,12 +658,22 @@ try {
     20_000,
   );
 
+  // A long note on the group (docs/spec.md 5.3 "聊天备注"): it must wrap, not overflow.
+  db.prepare("UPDATE chats SET note = ? WHERE id = 'c1'").run(
+    "本群巡检汇报限 2 行；周末路线以群公告为准，别转发到家里人群。Status reports here: two lines at most, and never repeat a member's phone number or home address in this group.\n下雨天先问领队再发通知。",
+  );
   db.close();
 
   const pages = process.env.UI_REMOTE_ONLY
     ? []
     : [
         ["agent", `/a/${alex.slug}`],
+        // A task's own page (docs/spec.md 4.13 "任务详情"): under way, delivered, stopped by an error.
+        ["task-running", `/a/${alex.slug}/task/t5`],
+        ["task-done", `/a/${alex.slug}/task/t7`],
+        ["task-error", `/a/${alex.slug}/task/t8`],
+        ["task-waiting", `/a/${alex.slug}/task/t9`],
+        ["task-paused", `/a/${alex.slug}/task/t10`],
         ["chat", `/a/${alex.slug}/chat`],
         ["chat-empty", `/a/${idleAgent.slug}/chat`],
         ["chat-paused", `/a/${pausedAgent.slug}/chat`],
@@ -629,15 +724,13 @@ try {
     // Alex answered long ago (m02/m04): no onboarding card.
     agent: (dom, zh) => {
       assert.ok(dom.includes("Saturday") || dom.includes("周六晴"), "agent activity did not render");
-      // A group that hears everything: the tier the owner picked, the names it is called by, what it does now.
-      assert.ok(dom.includes(zh ? "在聊时回得多快" : "Keeping up in a conversation"), "hearing tier missing");
+      // The activity is for reading: a group's settings are one click away, not laid out in it.
       assert.ok(
-        dom.includes(zh ? "省：最多攒 2 次快速查看" : "Save: up to 2 quick looks"),
-        "picked tier not explained",
+        !dom.includes(zh ? "在聊时回得多快" : "Keeping up in a conversation"),
+        "group settings in the activity",
       );
-      assert.ok(dom.includes(zh ? "群里怎么叫它" : "What the group calls it"), "group names missing");
-      assert.ok(dom.includes("Xiangshan Leader"), "a group name is not shown");
-      assert.ok(dom.includes(zh ? "在旁听" : "Listening in"), "hearing status missing");
+      assert.ok(!dom.includes(zh ? "机器人连续唤醒上限" : "Consecutive bot turns"), "bot turn limit in the activity");
+      assert.ok(dom.includes(zh ? 'title="群设置"' : 'title="Group settings"'), "group settings link missing");
       assert.ok(dom.includes(zh ? "工作中 · 2 件事" : "Working · 2 tasks"), "work under way not counted");
       assert.ok(dom.includes(zh ? "排队中" : "Queued"), "queued work not shown");
       assert.ok(!dom.includes(zh ? "上手" : "Getting started"), "answered agent still shows onboarding");
@@ -645,6 +738,38 @@ try {
         new RegExp(`<button[^>]*>\\s*${zh ? "忽略" : "Ignore"}\\s*</button>`).test(dom),
         "unanswered message missing its Ignore button",
       );
+    },
+    "task-running": (dom, zh) => {
+      assert.ok(dom.includes(zh ? "执行过程" : "How it went"), "task page has no steps");
+      assert.ok(dom.includes(zh ? "网页搜索" : "Web search"), "a known tool is not labelled");
+      assert.ok(dom.includes(zh ? "停下这项任务" : "Stop this task"), "running task has no stop");
+      assert.ok(dom.includes(zh ? "给这项正在运行的任务补充一句" : "Add a note for this running task"), "no note box");
+      assert.ok(dom.includes("公交时间以公园官网为准"), "the owner's note is missing");
+      assert.ok(dom.includes(zh ? "返回全部动态" : "All activity"), "task page has no way back");
+      assert.ok(!/\b(Session ID|JSONL|Worktree|Subagent)\b/.test(dom), "internal words on the task page");
+    },
+    "task-done": (dom, zh) => {
+      assert.ok(dom.includes(zh ? "交付总结" : "Result"), "delivered task has no result");
+      assert.ok(dom.includes("mcp__browser__screenshot"), "an unknown tool lost its name");
+      assert.ok(
+        !dom.includes(zh ? "给这项正在运行的任务补充一句" : "Add a note for this running task"),
+        "note box on done work",
+      );
+    },
+    "task-error": (dom, zh) => {
+      assert.ok(dom.includes(zh ? "出错原因" : "What went wrong"), "failed task has no reason");
+      assert.ok(new RegExp(`<button[^>]*>\\s*${zh ? "重试" : "Try again"}\\s*</button>`).test(dom), "no retry");
+    },
+    // Waiting for the answer it asked for: says what for (docs/spec.md 4.13 "等回复与已暂停").
+    "task-waiting": (dom, zh) => {
+      assert.ok(dom.includes(zh ? "等回复" : "Waiting for a reply"), "waiting task not labelled");
+      assert.ok(dom.includes(zh ? "等待：张云杨" : "Waiting for: 张云杨"), "waiting task does not say what for");
+    },
+    // Stopped short without asking anything: paused, with why, and can be continued.
+    "task-paused": (dom, zh) => {
+      assert.ok(dom.includes(zh ? "已暂停" : "Paused"), "paused task not labelled");
+      assert.ok(dom.includes(zh ? "没做完就停下了" : "Stopped before finishing"), "paused task does not say why");
+      assert.ok(new RegExp(`<button[^>]*>\\s*${zh ? "继续" : "Continue"}\\s*</button>`).test(dom), "no continue");
     },
     // Wilhelmina's turn failed: failure copy, never the replying spinner text.
     long: (dom, zh) => {
@@ -770,7 +895,7 @@ try {
               `--user-data-dir=${profile}`,
               `--lang=${locale}`,
               `--accept-lang=${locale}`,
-              `--window-size=${width},1600`,
+              `--window-size=${width},${HEIGHT}`,
               "--virtual-time-budget=5000",
               `--screenshot=${file}`,
               "--dump-dom",

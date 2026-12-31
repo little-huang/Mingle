@@ -169,24 +169,75 @@ export function formatHeard(
     })
     .filter(Boolean);
   const count = lines.length === 1 ? "1 message" : `${lines.length} messages`;
-  // The pace is the group's: a thread's stretch names the group it belongs to.
-  const hearId = chat.parentId ?? chat.id;
   // Only the newest ones fit: say how many came before, and where to read them.
   const earlier =
     omitted > 0 && messages[0]
       ? ` ${omitted === 1 ? "1 earlier message is" : `${omitted} earlier messages are`} not shown: \`message read ${chat.id} --before ${messages[0].id}\`.`
       : "";
+  // One line of signal: how to treat what was heard is in the guide (src/cli/manual.md "Groups").
   const live = heardNames(store, chat, messages, opts.live);
-  if (live.length > 0) {
-    return [
-      `[mingle] Heard in ${chat.id}: ${count}. You are in a conversation here with ${listNames(live)}: what they say is likely meant for you even without an @.${earlier} Reply as you would in chat: if what you will do takes a moment, send a short line first, then one thought per message. Answer one with \`message reply <msg>\`, or the group with \`message send --to ${chat.id}\`. Saying nothing is still fine if it was not for you.${bursts(store, chat, messages)}`,
-      ...lines,
-    ].join("\n\n");
-  }
+  const head =
+    live.length > 0
+      ? `[mingle] Heard in ${chat.id} (${count}; in conversation with ${listNames(live)})`
+      : `[mingle] Heard in ${chat.id} (${count}, none addressed to you)`;
+  return [`${head}${earlier}${live.length > 0 ? bursts(store, chat, messages) : ""}`, ...lines].join("\n\n");
+}
+
+/** A wait as people say it: "15 sec", "10 min", "2 h". */
+export function waitText(ms: number): string {
+  if (ms < 60_000) return `${Math.round(ms / 1000)} sec`;
+  if (ms < 3_600_000) return `${Math.round(ms / 60_000)} min`;
+  return `${Math.round(ms / 3_600_000)} h`;
+}
+
+/**
+ * A group message to the owner that the owner left unanswered, as it reaches the agent (docs/spec.md
+ * 4.2 "替我处理"): the message, what was said there since, where the owner can be reached privately,
+ * and how to handle it. Nobody waits on the agent for it: saying nothing is a normal end.
+ */
+export function formatStandIn(
+  store: Store,
+  o: {
+    message: Message;
+    chat: Chat;
+    ownerName: string | null;
+    waitMs: number;
+    mode: "ask" | "answer";
+    /** The owner spoke there since, not to this. */
+    missed: boolean;
+    following: readonly Message[];
+    /** Following messages not shown. */
+    omitted: number;
+    /** `--to` that reaches the owner privately. */
+    ownerTo: string;
+  },
+): string {
+  const owner = o.ownerName ? `your owner (${o.ownerName})` : "your owner";
+  const reply = `\`message reply ${o.message.id}\``;
+  const toOwner = `\`message send --to ${o.ownerTo}\``;
+  const head = `[mingle] For your owner in ${o.chat.id}: someone there asked ${owner}, not you, and ${o.missed ? `${owner} has spoken there since but not answered this, likely missed it` : `${owner} has not answered for ${o.waitMs >= 60_000 ? "over " : ""}${waitText(o.waitMs)}`}.`;
+  const first =
+    "First read what was said since, below. If it is already answered, settled or moot, do nothing at all: nothing in the group, nothing to your owner.";
+  const how = o.missed
+    ? `Your owner is active there, so do not answer for them in the group. Only remind them privately with ${toOwner}: who asked what, in a line or two, and what you would answer.`
+    : o.mode === "ask"
+      ? `Do not speak in the group. Tell your owner privately with ${toOwner}: who asked what, the context that matters, and the reply you suggest. When your owner decides, answer in the group with ${reply}, saying what they decided.`
+      : `If you can answer it or take care of it with confidence, do it in the group with ${reply}, as yourself on your owner's behalf. If it needs your owner's own decision (a commitment, an opinion, money, something only they know), do not guess in the group: ask your owner privately with ${toOwner}, then answer with ${reply} once they decide.`;
+  const said =
+    o.following.length === 0
+      ? "Nothing was said there since."
+      : `Said there since (${o.following.length + o.omitted}${o.omitted ? `, the latest ${o.following.length} shown` : ""}):`;
   return [
-    `[mingle] Heard in ${chat.id}: ${count} said there, none addressed to you.${earlier} This group lets you hear everything; speak only when you have something worth adding, or someone there clearly means you. Answer one with \`message reply <msg>\`, or the group with \`message send --to ${chat.id}\`. Saying nothing is fine, and then do not send anything to say so. If this group is mostly not for you, hear it less: \`chat hear ${hearId} --every 1h\`, or \`--mute\` to hear nothing until someone there addresses you.`,
-    ...lines,
+    `${head} ${first} ${how} Saying nothing in the group is never a failure here.`,
+    renderMessage(store, o.message),
+    said,
+    ...o.following.map((m) => renderMessage(store, m)).filter(Boolean),
   ].join("\n\n");
+}
+
+/** The owner spoke in the group after a stand-in reached the agent: it is theirs again. */
+export function formatOwnerBack(chatId: string, messageId: string): string {
+  return `[mingle] Your owner just spoke in ${chatId} themselves, so ${messageId} is theirs again: do not answer it in the group for them. If you have not sent anything about it yet, leave it.`;
 }
 
 /** A group the agent muted, once someone addresses it there: heard at the usual pace again. */
@@ -267,5 +318,22 @@ function bursts(store: Store, chat: Chat, messages: readonly Message[]): string 
     }
   }
   close();
-  return runs.map((r) => ` ${r.name} sent ${r.count} messages in a row: answer them once, not each.`).join("");
+  return runs.map((r) => ` ${r.name} sent ${r.count} in a row: answer once.`).join("");
+}
+
+/** A chat note is shown up to this many characters; the rest is one `chat info` away. */
+const CHAT_NOTE_CARD_CHARS = 600;
+
+/**
+ * The agent's note on a chat, as it comes with the first message from there in a session
+ * (docs/spec.md 5.1 "chat note"): a thread without a note of its own goes by its group's.
+ */
+export function chatNoteLine(store: Store, chatId: string): { chat: string; text: string } | undefined {
+  let chat = store.chat(chatId);
+  if (chat && !chat.note?.trim() && chat.parentId) chat = store.chat(chat.parentId);
+  const note = chat?.note?.trim();
+  if (!chat || !note) return undefined;
+  const short =
+    note.length > CHAT_NOTE_CARD_CHARS ? `${note.slice(0, CHAT_NOTE_CARD_CHARS)}… (rest: chat info ${chat.id})` : note;
+  return { chat: chat.id, text: `[mingle] About chat ${chat.id}${chat.name ? ` (${chat.name})` : ""}: ${short}` };
 }

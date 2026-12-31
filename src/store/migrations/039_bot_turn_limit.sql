@@ -1,0 +1,1 @@
+ALTER TABLE chats ADD COLUMN bot_turn_limit INTEGER NOT NULL DEFAULT 5 CHECK (bot_turn_limit BETWEEN 1 AND 100);

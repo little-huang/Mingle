@@ -488,21 +488,16 @@ html:not(.js) .hero-switch {
 }
 
 /* Chat app marks */
+/* Each mark is a whole app icon (web/src/marks.ts), tile and hairline edge included. */
 .app-icon {
   display: inline-flex;
   flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
   width: var(--size);
   height: var(--size);
-  border-radius: calc(var(--size) * 0.26);
-  color: #fff;
 }
-/* A hairline so dark marks (GitHub) keep their edge on the dark page. */
-@media (prefers-color-scheme: dark) {
-  .app-icon {
-    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
-  }
+.app-icon svg {
+  width: 100%;
+  height: 100%;
 }
 .brain-icon {
   display: inline-flex;
@@ -566,9 +561,6 @@ html:not(.js) .hero-switch {
 }
 .logos a:hover {
   color: var(--ink);
-}
-.logos .app-icon {
-  border-radius: 6px;
 }
 
 /* Sections */

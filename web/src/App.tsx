@@ -38,8 +38,11 @@ export type View =
   | { kind: "home" }
   | { kind: "new" }
   | { kind: "settings"; focus?: "network" }
-  /** `tab`: a link straight to the private chat (`/a/<slug>/chat`), as the desktop app's notifications open. */
-  | { kind: "agent"; slug: string; tab?: "chat" }
+  /**
+   * `tab`: a link straight to the private chat (`/a/<slug>/chat`), as the desktop app's notifications
+   * open. `task`: a task's own page (`/a/<slug>/task/<id>`, docs/spec.md 4.13 "任务详情").
+   */
+  | { kind: "agent"; slug: string; tab?: "chat"; task?: string }
   | { kind: "connect"; slug: string; platform?: string };
 
 function viewFromPath(): View {
@@ -51,6 +54,10 @@ function viewFromPath(): View {
     const slug = decodeURIComponent(connect[1]);
     return connect[2] ? { kind: "connect", slug, platform: connect[2] } : { kind: "connect", slug };
   }
+  const task = /^\/a\/([^/]+)\/task\/([^/]+)/.exec(path);
+  if (task?.[1] && task[2]) {
+    return { kind: "agent", slug: decodeURIComponent(task[1]), task: decodeURIComponent(task[2]) };
+  }
   const agent = /^\/a\/([^/]+)(\/chat)?/.exec(path);
   if (!agent?.[1]) return { kind: "home" };
   return agent[2]
@@ -61,7 +68,7 @@ function viewFromPath(): View {
 function pathFor(view: View): string {
   switch (view.kind) {
     case "agent":
-      return `/a/${encodeURIComponent(view.slug)}${view.tab === "chat" ? "/chat" : ""}`;
+      return `/a/${encodeURIComponent(view.slug)}${view.tab === "chat" ? "/chat" : view.task ? `/task/${encodeURIComponent(view.task)}` : ""}`;
     case "connect":
       return `/a/${encodeURIComponent(view.slug)}/connect${view.platform ? `/${view.platform}` : ""}`;
     case "new":
@@ -93,11 +100,11 @@ export function App() {
 export type Navigate = (view: View, options?: { replace?: boolean }) => void;
 
 /** One request per view object: the same view keeps its request, a new navigation makes a new one. */
-const requests = new WeakMap<View, { tab: "chat" }>();
-function requested(view: View, tab: "chat"): { tab: "chat" } {
+const requests = new WeakMap<View, { tab: "chat" | "activity"; task?: string }>();
+function requested(view: View, tab: "chat" | "activity", task?: string): { tab: "chat" | "activity"; task?: string } {
   let request = requests.get(view);
   if (!request) {
-    request = { tab };
+    request = task ? { tab, task } : { tab };
     requests.set(view, request);
   }
   return request;
@@ -225,7 +232,12 @@ function Shell() {
 
   const slug = view.kind === "agent" || view.kind === "connect" ? view.slug : undefined;
   // Each navigation that names a tab is a new request, so opening the same link again switches back to it.
-  const requestedTab = view.kind === "agent" && view.tab ? requested(view, view.tab) : undefined;
+  const requestedTab =
+    view.kind === "agent" && view.task
+      ? requested(view, "activity", view.task)
+      : view.kind === "agent" && view.tab
+        ? requested(view, view.tab)
+        : undefined;
   const current = slug ? agents?.find((a) => a.slug === slug) : undefined;
 
   let page: React.ReactNode =

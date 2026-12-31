@@ -11,10 +11,15 @@ import {
   FEISHU_SCOPES,
   type FeishuApi,
   feishuChannel,
+  forwardedAttachments,
   GROUP_MESSAGES_SCOPE,
   groupThread,
   type LarkChannelLike,
   PROFILE_SCOPES,
+  postResources,
+  rawEvent,
+  readableForwarded,
+  stripParagraphs,
   toInbound,
 } from "../src/channels/feishu/feishu.ts";
 import { eventually, type Rig, rig, until } from "./helpers.ts";
@@ -69,6 +74,9 @@ function fakeLark() {
   let failNext: string | undefined;
   let history: unknown[] | undefined;
   const listed: unknown[] = [];
+  /** What message.get answers for a message ID, as Feishu's items. */
+  const stored = new Map<string, unknown[]>();
+  const gets: string[] = [];
   const channel = {
     async connect() {
       connected = true;
@@ -188,6 +196,9 @@ function fakeLark() {
             },
             // A message sent to someone by open_id lives in the direct chat Feishu made for it.
             async get({ path }: { path: { message_id: string } }) {
+              gets.push(path.message_id);
+              const items = stored.get(path.message_id);
+              if (items) return { code: 0, data: { items } };
               const to = sent.find((_, i) => `om_out_${i + 1}` === path.message_id)?.to ?? "";
               return { code: 0, data: { items: [{ message_id: path.message_id, chat_id: `oc_dm_${to}` }] } };
             },
@@ -215,6 +226,9 @@ function fakeLark() {
       async request({ url }: { url: string }) {
         if (url === "/open-apis/im/v1/chats/oc_1/members/bots")
           return { code: 0, data: { items: [{ bot_id: "ou_other_bot", bot_name: "值班机器人" }] } };
+        // A group with only this bot in it.
+        if (url === "/open-apis/im/v1/chats/oc_solo/members/bots")
+          return { code: 0, data: { items: [{ bot_id: "ou_bot", bot_name: "Alex" }] } };
         throw new Error(`unexpected ${url}`);
       },
       contact: {
@@ -259,6 +273,8 @@ function fakeLark() {
       history = items;
     },
     listed,
+    stored,
+    gets,
   };
 }
 
@@ -326,6 +342,23 @@ describe("feishu toInbound", () => {
     expect(groupThread("oc_1:om_0")).toEqual({ chat: "oc_1", root: "om_0" });
     expect(groupThread("oc_1")).toBeUndefined();
     expect(groupThread("doc:docx:tok:c1")).toBeUndefined();
+  });
+
+  it("passes the root of a reply thread on, direct chats included", () => {
+    // A third reply in a direct chat's thread: it replies to the one before it, the root names the work.
+    const inbound = toInbound(
+      message({ chatType: "p2p", messageId: "om_3", replyToMessageId: "om_2", rootId: "om_1", threadId: "omt_1" }),
+      bot,
+      undefined,
+    );
+    expect(inbound).toMatchObject({ chat: { platformId: "oc_1", kind: "dm" }, replyTo: "om_2", threadRootId: "om_1" });
+    // The first reply already quotes the root: nothing more to say.
+    const first = toInbound(
+      message({ chatType: "p2p", messageId: "om_2", replyToMessageId: "om_1", rootId: "om_1" }),
+      bot,
+      undefined,
+    );
+    expect(first?.threadRootId).toBeUndefined();
   });
 
   it("treats direct messages as addressed and ignores the bot's own messages", () => {
@@ -577,7 +610,8 @@ describe("feishu connection", () => {
       replyTo: "om_1",
       files: [{ path: join(dir, "plan.pdf") }, { path: join(dir, "map.png") }],
     });
-    expect(result).toEqual({ kind: "sent", platformId: "om_out_3" });
+    // Quoted by its text; a reply to either file finds the same message (MING-305).
+    expect(result).toEqual({ kind: "sent", platformId: "om_out_1", platformIds: ["om_out_1", "om_out_2", "om_out_3"] });
     expect(lark.sent.map((s) => Object.keys(s.input as object)[0])).toEqual(["markdown", "file", "image"]);
     expect(lark.sent[0]?.opts).toEqual({ replyTo: "om_1" });
 
@@ -900,7 +934,7 @@ describe("feishu group messages permission", () => {
 });
 
 describe("feishu reactions and live cards", () => {
-  it("swaps OnIt for DONE, streams a progress card in groups, then replaces it with a post reply", async () => {
+  it("swaps OnIt for DONE, and never recalls a progress card in a group (MING-280)", async () => {
     const lark = fakeLark();
     const channel = feishuChannel({ api: fakeApi({ activated: () => true }), createChannel: () => lark.channel });
     const connection = await channel.connect(
@@ -916,34 +950,98 @@ describe("feishu reactions and live cards", () => {
     await connection.react(chat, "om_1", "done");
     expect(lark.reactions).toEqual(["+OnIt", "-r-OnIt", "+DONE"]);
 
-    const live = await connection.startLive?.(chat, {
-      replyTo: "om_1",
+    // Another bot is in the group: it would read a card only as Feishu's placeholder, and a card
+    // swapped for a post would show everyone "recalled a message". No card: the reaction shows work.
+    expect(await connection.startLive?.(chat, { replyTo: "om_1", mention: "ou_asker", initial: "…" })).toBeUndefined();
+    const thread = { platformId: "oc_1:om_root", kind: "thread" as const };
+    expect(
+      await connection.startLive?.(thread, { replyTo: "om_2", mention: "ou_asker", initial: "…" }),
+    ).toBeUndefined();
+    // A lookup that fails counts as another bot.
+    const unknown = { platformId: "oc_unknown", kind: "group" as const };
+    expect(await connection.startLive?.(unknown, { replyTo: "om_3", initial: "…" })).toBeUndefined();
+    expect(lark.cards).toHaveLength(0);
+
+    // Only this bot in the group: the progress card streams and turns into the answer in place.
+    const solo = { platformId: "oc_solo", kind: "group" as const };
+    const live = await connection.startLive?.(solo, {
+      replyTo: "om_4",
       mention: "ou_asker",
       initial: "**正在思考** · 0 秒",
     });
     await live?.update("**正在处理** · 3 秒\n\n· 运行命令");
-    const result = await live?.finish("**周六**晴");
-    // In groups, the final answer goes out as a post message so other bots can read it,
-    // and the temporary streaming progress card is deleted.
-    expect(result).toEqual({ kind: "sent", platformId: "om_out_1" });
-    expect(lark.deleted).toEqual(["om_card"]);
-    expect(lark.sent[0]).toEqual({
-      to: "oc_1",
-      input: { markdown: '<at user_id="ou_asker"></at> **周六**晴' },
-      opts: { replyTo: "om_1" },
-    });
-    expect(lark.cards).toHaveLength(1);
+    expect(await live?.finish("**周六**晴")).toEqual({ kind: "sent", platformId: "om_card" });
     expect(lark.cards[0]).toMatchObject({
-      replyTo: "om_1",
-      contents: ["**正在思考** · 0 秒", "**正在处理** · 3 秒\n\n· 运行命令"],
+      replyTo: "om_4",
+      contents: ["**正在思考** · 0 秒", "**正在处理** · 3 秒\n\n· 运行命令", "<at id=ou_asker></at> **周六**晴"],
     });
-    expect(lark.cards[0]?.sequences).toEqual([1]);
 
-    // When settled via cancel (e.g. answered by a separate message send), the progress card is deleted.
-    const second = await connection.startLive?.(chat, { replyTo: "om_2", initial: "…" });
-    await second?.cancel?.();
-    expect(lark.deleted).toEqual(["om_card", "om_card"]);
+    // A direct chat streams a card as before.
+    const dm = await connection.startLive?.({ platformId: "oc_dm", kind: "dm" }, { replyTo: "om_5", initial: "…" });
+    expect(await dm?.finish("好")).toEqual({ kind: "sent", platformId: "om_card" });
+    expect(lark.cards).toHaveLength(2);
+    expect(lark.deleted).toEqual([]);
+    expect(lark.sent).toEqual([]);
     await connection.close();
+  });
+
+  it("opens no card once another bot speaks in the group, or another of this computer's bots is there (MING-305)", async () => {
+    const lark = fakeLark();
+    const channel = feishuChannel({ api: fakeApi({ activated: () => true }), createChannel: () => lark.channel });
+    const received: InboundMessage[] = [];
+    const connection = await channel.connect(
+      { appId: "cli_1", appSecret: "s" },
+      {
+        onMessage: (m) => received.push(m),
+        onState: () => {},
+        onMembership: () => {},
+      },
+    );
+    const solo = { platformId: "oc_solo", kind: "group" as const };
+    // Feishu lists no other bot there yet: the card streams.
+    expect(await connection.startLive?.(solo, { replyTo: "om_1", initial: "…" })).toBeDefined();
+    expect(lark.cards).toHaveLength(1);
+
+    // Another bot speaks there: no more cards, whatever the cached member list said.
+    await lark.emit(
+      "message",
+      message({
+        messageId: "om_bot",
+        chatId: "oc_solo",
+        senderId: "ou_ci",
+        mentionedBot: false,
+        raw: { sender: { sender_id: { open_id: "ou_ci" }, sender_type: "app" }, message: {} },
+      }),
+    );
+    await until(() => received.length === 1, 2000);
+    expect(await connection.startLive?.(solo, { replyTo: "om_2", initial: "…" })).toBeUndefined();
+    expect(
+      await connection.startLive?.(
+        { platformId: "oc_solo:om_root", kind: "thread" },
+        { replyTo: "om_3", initial: "…" },
+      ),
+    ).toBeUndefined();
+
+    expect(lark.cards).toHaveLength(1);
+    await connection.close();
+
+    // Another of this computer's bots is in the group: known before Feishu lists it there.
+    const again = fakeLark();
+    const second = await feishuChannel({
+      api: fakeApi({ activated: () => true }),
+      createChannel: () => again.channel,
+    }).connect(
+      { appId: "cli_1", appSecret: "s" },
+      {
+        onMessage: () => {},
+        onState: () => {},
+        onMembership: () => {},
+        hasSiblingInChat: (chat) => chat === "oc_solo",
+      },
+    );
+    expect(await second.startLive?.(solo, { replyTo: "om_4", initial: "…" })).toBeUndefined();
+    expect(again.cards).toHaveLength(0);
+    await second.close();
   });
 
   const liveCard = async () => {
@@ -1208,7 +1306,7 @@ describe("feishu mentions (MING-107)", () => {
     return { lark, connection };
   };
 
-  it("writes @name as a real mention in a post and in a live reply", async () => {
+  it("writes @name as a real mention in a post", async () => {
     const { lark, connection } = await connect();
     expect(connection.capabilities().mentions).toBe(true);
     const chat = { platformId: "oc_1", kind: "group" as const };
@@ -1216,36 +1314,6 @@ describe("feishu mentions (MING-107)", () => {
     await connection.send({ chat, text: "@Mingle产品经理 想听你一句", mentions });
     expect(lark.sent[0]?.input).toEqual({ markdown: '<at user_id="ou_pm">Mingle产品经理</at> 想听你一句' });
 
-    const live = await connection.startLive?.(chat, { replyTo: "om_1", mention: "ou_asker", initial: "…" });
-    await live?.finish("@Mingle产品经理想听你一句", mentions);
-    expect(lark.sent[1]).toEqual({
-      to: "oc_1",
-      input: { markdown: '<at user_id="ou_asker"></at> <at user_id="ou_pm">Mingle产品经理</at>想听你一句' },
-      opts: { replyTo: "om_1" },
-    });
-    expect(lark.deleted).toEqual(["om_card"]);
-
-    // The asker named in the answer is mentioned once, where the answer names them.
-    const again = await connection.startLive?.(chat, { replyTo: "om_2", mention: "ou_asker", initial: "…" });
-    await again?.finish("好的 @张三", [{ id: "ou_asker", name: "张三" }]);
-    expect(lark.sent[2]).toEqual({
-      to: "oc_1",
-      input: { markdown: '好的 <at user_id="ou_asker">张三</at>' },
-      opts: { replyTo: "om_2" },
-    });
-    expect(lark.cards[1]?.replyInThread).toBeUndefined();
-
-    // A live reply inside a group thread streams in-thread, deletes the progress card, and posts the answer in-thread.
-    const thread = { platformId: "oc_1:om_root", kind: "thread" as const };
-    const inThread = await connection.startLive?.(thread, { replyTo: "om_3", mention: "ou_asker", initial: "…" });
-    await inThread?.finish("Got it");
-    expect(lark.cards[2]?.replyTo).toBe("om_3");
-    expect(lark.cards[2]?.replyInThread).toBe(true);
-    expect(lark.sent[3]).toEqual({
-      to: "oc_1",
-      input: { markdown: '<at user_id="ou_asker"></at> Got it' },
-      opts: { replyTo: "om_3", replyInThread: true },
-    });
     await connection.close();
   });
 
@@ -1262,5 +1330,225 @@ describe("feishu mentions (MING-107)", () => {
       "群",
     );
     expect(inbound?.mentions).toEqual([{ id: "ou_other", name: "Bryce小跟班", isBot: false }]);
+  });
+});
+
+describe("feishu attachments and history (MING-300)", () => {
+  const connect = async (lark: ReturnType<typeof fakeLark>) => {
+    const received: InboundMessage[] = [];
+    let options: LarkChannelOptions | undefined;
+    const channel = feishuChannel({
+      api: fakeApi({ activated: () => true }),
+      createChannel: (o) => {
+        options = o;
+        return lark.channel;
+      },
+    });
+    const connection = await channel.connect(
+      { appId: "cli_1", appSecret: "s" },
+      { onMessage: (m) => received.push(m), onState: () => {}, onMembership: () => {} },
+    );
+    return { connection, received, options: () => options };
+  };
+  const fileItem = (id: string, at: number, name: string, chat = "oc_dm") => ({
+    message_id: id,
+    msg_type: "file",
+    create_time: String(at),
+    chat_id: chat,
+    sender: { id: "ou_user", id_type: "open_id", sender_type: "user" },
+    body: { content: JSON.stringify({ file_key: `file_${id}`, file_name: name }) },
+  });
+  const dmText = (id: string, at: number, partial: Partial<NormalizedMessage> = {}) =>
+    message({
+      messageId: id,
+      chatId: "oc_dm",
+      chatType: "p2p",
+      content: "请阅读这两个文件",
+      createTime: at,
+      raw: {
+        sender: { sender_id: { open_id: "ou_user" }, sender_type: "user" },
+        message: { message_id: id, chat_id: "oc_dm", chat_type: "p2p", message_type: "text", content: "{}" },
+      } as never,
+      ...partial,
+    });
+
+  it("reads a listed direct message as a direct message, not a group's", () => {
+    const raw = rawEvent(fileItem("om_a", 1, "a.docx") as never, "oc_dm", "p2p");
+    expect(raw?.message.chat_type).toBe("p2p");
+    expect(rawEvent(fileItem("om_a", 1, "a.docx") as never, "oc_9")?.message.chat_type).toBe("group");
+  });
+
+  it("hands over the files dropped into a direct chat just before the first message, once per connection", async () => {
+    const lark = fakeLark();
+    // Newest first, as Feishu lists them. om_late was sent after the text and comes as its own event.
+    lark.setHistory([
+      fileItem("om_late", 1_700_000_009_000, "late.docx"),
+      { ...fileItem("om_text", 1_700_000_005_000, "x"), msg_type: "text", body: { content: '{"text":"x"}' } },
+      fileItem("om_b", 1_700_000_002_000, "需求说明.docx"),
+      fileItem("om_a", 1_700_000_001_000, "CRM 设计.docx"),
+      // The bot's own reply from before.
+      { ...fileItem("om_self", 1_700_000_000_000, "x"), sender: { id: "cli_1", sender_type: "app" } },
+    ]);
+    const { connection, received } = await connect(lark);
+    await lark.emit("message", dmText("om_text", 1_700_000_005_000));
+    expect(lark.listed[0]).toMatchObject({
+      params: { container_id_type: "chat", container_id: "oc_dm", sort_type: "ByCreateTimeDesc", page_size: 20 },
+    });
+    expect(received.map((m) => [m.platformId, m.chat.kind, m.earlier])).toEqual([
+      ["om_a", "dm", true],
+      ["om_b", "dm", true],
+      ["om_text", "dm", undefined],
+    ]);
+    expect(received[0]?.attachments).toEqual([{ id: "om_a|file|file_om_a", name: "CRM 设计.docx" }]);
+    expect(received[1]?.attachments).toEqual([{ id: "om_b|file|file_om_b", name: "需求说明.docx" }]);
+
+    // The chat is caught up: the next message reads nothing.
+    await lark.emit("message", dmText("om_next", 1_700_000_010_000));
+    expect(lark.listed).toHaveLength(1);
+    // After a reconnect, the gap is read again with the chat's next message; what it has is skipped.
+    await lark.emit("reconnected", undefined);
+    await lark.emit("message", dmText("om_after", 1_700_000_020_000));
+    expect(lark.listed).toHaveLength(2);
+    expect(received.map((m) => m.platformId)).toEqual(["om_a", "om_b", "om_text", "om_next", "om_late", "om_after"]);
+    await connection.close();
+  });
+
+  it("reads a quoted message the run has not seen, files and all, before the reply", async () => {
+    const lark = fakeLark();
+    lark.stored.set("om_old", [fileItem("om_old", 1_699_000_000_000, "合同.pdf")]);
+    const { connection, received } = await connect(lark);
+    await lark.emit("message", dmText("om_q", 1_700_000_005_000, { replyToMessageId: "om_old" }));
+    expect(received.map((m) => [m.platformId, m.earlier, m.replyTo])).toEqual([
+      ["om_old", true, undefined],
+      ["om_q", undefined, "om_old"],
+    ]);
+    expect(received[0]?.attachments).toEqual([{ id: "om_old|file|file_om_old", name: "合同.pdf" }]);
+    // Quoted again, or a quote of something it has: no lookup.
+    await lark.emit("message", dmText("om_q2", 1_700_000_006_000, { replyToMessageId: "om_old" }));
+    await lark.emit("message", dmText("om_q3", 1_700_000_007_000, { replyToMessageId: "om_q" }));
+    // A quote of the bot's own message: it sent it, so nothing to read.
+    const sent = await connection.send({ chat: { platformId: "oc_dm", kind: "dm" }, text: "好的" });
+    await lark.emit(
+      "message",
+      dmText("om_q4", 1_700_000_008_000, { replyToMessageId: sent.kind === "sent" ? sent.platformId : "" }),
+    );
+    expect(lark.gets).toEqual(["om_old"]);
+    expect(received).toHaveLength(5);
+    await connection.close();
+  });
+
+  it("keeps a post's file names and the elements the SDK drops, and strips <p> outside code", async () => {
+    const content = JSON.stringify({
+      zh_cn: {
+        title: "",
+        content: [
+          [{ tag: "md", text: "<p>看一下是否有bug</p>" }],
+          [{ tag: "media", file_key: "file_v", file_name: "演示.mp4", image_key: "img_cover" }],
+          [{ tag: "file", file_key: "file_d", file_name: "需求.docx" }],
+          [{ tag: "img", image_key: "img_1" }],
+          [{ tag: "folder", file_key: "fold_1", file_name: "资料" }],
+          [{ tag: "docs", title: "设计文档", href: "https://x.feishu.cn/docx/abc" }],
+          [{ tag: "code_block", language: "html", text: "<p>keep</p>" }],
+        ],
+      },
+    });
+    const raw = {
+      sender: { sender_id: { open_id: "ou_user" }, sender_type: "user" },
+      message: { message_id: "om_p", chat_id: "oc_dm", chat_type: "p2p", message_type: "post", content },
+    } as sdk.RawMessageEvent;
+    const normalized = await sdk.normalize(raw, { botIdentity: { openId: "ou_bot", name: "Alex" } });
+    const inbound = toInbound({ ...normalized, raw }, bot, undefined);
+    expect(inbound?.attachments).toEqual([
+      { id: "om_p|file|file_v", name: "演示.mp4" },
+      { id: "om_p|image|img_1", name: "image-2.png", mime: "image/png" },
+      { id: "om_p|file|file_d", name: "需求.docx" },
+    ]);
+    expect(inbound?.text).toContain("看一下是否有bug");
+    expect(inbound?.text).not.toMatch(/<p>看一下/);
+    expect(inbound?.text).toContain('<file key="file_v" name="演示.mp4"/>');
+    expect(inbound?.text).toContain('<file key="file_d" name="需求.docx"/>');
+    expect(inbound?.text).toContain('<folder key="fold_1" name="资料"/>');
+    expect(inbound?.text).toContain("[设计文档](https://x.feishu.cn/docx/abc)");
+    expect(inbound?.text).toContain("```html\n<p>keep</p>\n```");
+
+    expect(postResources(content).resources.map((r) => r.fileKey)).toEqual(["file_v", "file_d", "img_1"]);
+    expect(stripParagraphs("<p>第一段</p><p>第二段</p>")).toBe("第一段\n第二段");
+    expect(stripParagraphs("说 `<p>` 是段落\n```\n<p>x</p>\n```")).toBe("说 `<p>` 是段落\n```\n<p>x</p>\n```");
+    expect(stripParagraphs("<pre>x</pre>")).toBe("<pre>x</pre>");
+  });
+
+  it("gives a forwarded chat record every file and image in it, and its cards' text", async () => {
+    const items = [
+      { message_id: "om_fw", msg_type: "merge_forward", body: { content: "Merged and Forwarded Message" } },
+      { ...fileItem("om_c1", 1_700_000_001_000, "CRM.docx"), upper_message_id: "om_fw" },
+      {
+        message_id: "om_c2",
+        msg_type: "image",
+        create_time: "1700000002000",
+        upper_message_id: "om_fw",
+        sender: { id: "ou_user", sender_type: "user" },
+        body: { content: JSON.stringify({ image_key: "img_c2" }) },
+      },
+      {
+        message_id: "om_c3",
+        msg_type: "interactive",
+        create_time: "1700000003000",
+        upper_message_id: "om_fw",
+        sender: { id: "cli_ci", sender_type: "app" },
+        body: { content: JSON.stringify({ title: "构建结果", elements: [[{ tag: "text", text: "部署成功" }]] }) },
+      },
+    ];
+    expect(forwardedAttachments(items as never, "om_fw")).toEqual([
+      { id: "om_c1|file|file_om_c1", name: "CRM.docx" },
+      { id: "om_c2|image|img_c2", name: "image-2.png", mime: "image/png" },
+    ]);
+    expect(readableForwarded(items as never)[3]).toMatchObject({ msg_type: "text" });
+
+    const lark = fakeLark();
+    lark.stored.set("om_fw", items);
+    const { connection, received } = await connect(lark);
+    await lark.emit(
+      "message",
+      dmText("om_fw", 1_700_000_005_000, {
+        rawContentType: "merge_forward",
+        content: "<forwarded_messages/>",
+        raw: {
+          sender: { sender_id: { open_id: "ou_user" }, sender_type: "user" },
+          message: {
+            message_id: "om_fw",
+            chat_id: "oc_dm",
+            chat_type: "p2p",
+            message_type: "merge_forward",
+            content: "Merged and Forwarded Message",
+          },
+        } as never,
+      }),
+    );
+    const forwarded = received.at(-1);
+    expect(forwarded?.platformId).toBe("om_fw");
+    expect(forwarded?.attachments.map((a) => a.id)).toEqual(["om_c1|file|file_om_c1", "om_c2|image|img_c2"]);
+    expect(forwarded?.text).toContain('name="CRM.docx"');
+    expect(forwarded?.text).toContain("构建结果\n");
+    expect(forwarded?.text).toContain("部署成功");
+    expect(forwarded?.text).not.toContain("[interactive card]");
+    await connection.close();
+  });
+
+  it("turns the SDK's chat queue off, and keeps a file and the text after it as two messages in order", async () => {
+    const lark = fakeLark();
+    const { connection, received, options } = await connect(lark);
+    expect(options()?.safety?.chatQueue).toEqual({ enabled: false });
+    const file = dmText("om_file", 1_700_000_001_000, {
+      content: '<file key="file_1" name="a.docx"/>',
+      rawContentType: "file",
+      resources: [{ type: "file", fileKey: "file_1", fileName: "a.docx" }],
+    });
+    delete file.senderName;
+    // Both arrive before the first is handled (its sender's name is still being looked up).
+    await Promise.all([lark.emit("message", file), lark.emit("message", dmText("om_ask", 1_700_000_002_000))]);
+    expect(received.map((m) => m.platformId)).toEqual(["om_file", "om_ask"]);
+    expect(received[0]?.attachments).toEqual([{ id: "om_file|file|file_1", name: "a.docx" }]);
+    expect(received[1]?.attachments).toEqual([]);
+    await connection.close();
   });
 });

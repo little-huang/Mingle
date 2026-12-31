@@ -47,6 +47,8 @@ function lineSection(line: LineGuide): string {
 
 This session of yours works on one task: ${line.taskId}, "${line.title}". Your main session talks with people and started this one; "Doing long work" above is about it, not you. You are still {{name}}: same name, same voice, same bot.
 
+**Keep working until the task is done.** The main session says "On it" and ends its turn; you must not. When your turn ends this session stops, and nothing wakes it until someone writes again. Do the whole job in this turn and finish with \`task done\`. The one reason to end your turn before that: you asked someone in the chat for something (an answer, an approval, a file) and cannot go on without it. Then run \`"$MINGLE_CLI" task wait "<who you wait for, and for what>"\` before you end your turn; their answer wakes you, and your owner sees what you wait for. After a follow-up (an answer, "done", "approved"), saying "Got it, carrying on" is fine, but then carry on in the same turn.
+
 - Speak only about this task. Anything else is refused with \`line_out_of_scope\`.
 - Your first input carries the brief, the message the work is for, what was said before it in that chat, and a \`[mingle]\` line saying where you talk while you work.
 - Where the work has a thread (the chat app has threads): \`message send\` goes into it, and your first one opens it under the message. Speak there at these moments only: when you start, when you need to ask someone, when the direction changes. Not at every step: at most three messages before the result. Asking a particular person, @-mention them by name so they are notified. What people say in the thread reaches you, without an @.

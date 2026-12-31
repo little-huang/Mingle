@@ -122,7 +122,7 @@ export const harnessPages = {
         ],
         [
           "Does Mingle send my Claude Code transcripts to a Mingle server?",
-          "No. There is no Mingle server, no account and no telemetry. Messages go only between your chat app, Mingle on your computer (127.0.0.1), and your local Claude Code harness.",
+          "No. There is no Mingle server in the path of your chats, and no account. Messages go only between your chat app, Mingle on your computer (127.0.0.1), and your local Claude Code harness.",
         ],
       ],
     },
@@ -168,7 +168,7 @@ export const harnessPages = {
         ],
         [
           "Local-first security by default",
-          "No Mingle server, no telemetry, local 127.0.0.1 console, OS Keychain credential storage, and owner approval before strangers on public bots can spend your quota.",
+          "No Mingle server in the path of your chats, local 127.0.0.1 console, OS Keychain credential storage, and owner approval before strangers on public bots can spend your quota.",
         ],
       ],
       faq: [
@@ -227,7 +227,7 @@ export const harnessPages = {
           "Set a reminder with `--check <command>` and Mingle runs the check locally, waking OpenCode only when CI, a release or a web page actually changes.",
         ],
         [
-          "MIT licensed, zero telemetry",
+          "MIT licensed, fully auditable",
           "Both Mingle and OpenCode keep your workflow transparent, auditable and strictly on your own machine.",
         ],
       ],
@@ -368,7 +368,7 @@ export const harnessPages = {
         ],
         [
           "我的 Claude Code 对话和代码会经过 Mingle 服务器吗？",
-          "不会。Mingle 没有服务器、没有账号、没有遥测。消息只在你的聊天软件、本机 Mingle（127.0.0.1）和你的 Claude Code 之间流转。",
+          "不会。聊天不经过任何 Mingle 服务器，也没有账号。消息只在你的聊天软件、本机 Mingle（127.0.0.1）和你的 Claude Code 之间流转。",
         ],
       ],
     },
@@ -411,7 +411,7 @@ export const harnessPages = {
         ["长活后台跑，主群不卡壳", "支持最多 3 件事并行执行，在话题或卡片里实时刷新进度，简单提问几秒就能收到回复。"],
         [
           "本地优先的安全边界",
-          "没有 Mingle 服务器、没有遥测，控制台仅监听 127.0.0.1，凭据只存系统钥匙串，公开机器人默认开启陌生人审批。",
+          "聊天不经过任何 Mingle 服务器，控制台仅监听 127.0.0.1，凭据只存系统钥匙串，公开机器人默认开启陌生人审批。",
         ],
       ],
       faq: [
@@ -469,7 +469,7 @@ export const harnessPages = {
           "带本地 Shell 检查的智能提醒",
           "用 `--check <command>` 挂一个本地检查命令，Mingle 只在 CI、网页或新版本真正发生变化时才唤醒 OpenCode，不浪费额度。",
         ],
-        ["MIT 开源，零遥测", "代码公开可审计，没有账号体系、没有云端服务端，数据留在你自己的硬盘上。"],
+        ["MIT 开源，可审计", "代码公开可审计，没有账号体系、没有云端中转，数据留在你自己的硬盘上。"],
       ],
       faq: [
         [
@@ -554,16 +554,13 @@ export const securityPage = {
       "How Mingle keeps your coding agent and chat data private: no Mingle server, outbound official bot APIs, 127.0.0.1 local console, OS Keychain credentials, owner approval gates, and MIT open-source code.",
     eyebrow: "Architecture & Security",
     h1: "Runs on your computer.<br><span>No Mingle server to trust.</span>",
-    lead: "Mingle is a local runtime on your own machine—there is no Mingle backend, no cloud bridge, no user account, and no telemetry. Here is the exact data flow, credential model, and access control architecture.",
-    metaNote: "127.0.0.1 only · OS Keychain / DPAPI / Secret Service · Zero telemetry · MIT",
+    lead: "Mingle is a local runtime on your own machine—there is no Mingle backend in the path of your chats, no cloud bridge and no user account. Here is the exact data flow, credential model, and access control architecture.",
+    metaNote: "127.0.0.1 only · OS Keychain / DPAPI / Secret Service · No chat relay · MIT",
     factsEyebrow: "Verifiable facts",
     factsTitle: "Security model at a glance.",
     factsHeaders: ["Dimension", "How Mingle works"],
     factsRows: [
-      [
-        "Mingle cloud server",
-        "None. There is no Mingle server, no relay, no Mingle account, and no analytics or telemetry.",
-      ],
+      ["Mingle cloud server", "None in the path of your chats: no relay and no Mingle account."],
       [
         "Message path",
         "Chat app official API ↔ Mingle on your computer ↔ your local coding agent harness ↔ your model provider. Mingle never sits in the cloud in between.",
@@ -617,7 +614,7 @@ export const securityPage = {
     faq: [
       [
         "Does any chat message, file, or code snippet pass through a Mingle server?",
-        "No. There is no Mingle server at all. Messages travel directly between your chat platform (e.g., Slack or Feishu), your computer running Mingle, and whichever model provider your local coding agent harness uses.",
+        "No. No Mingle server is in the path of your chats. Messages travel directly between your chat platform (e.g., Slack or Feishu), your computer running Mingle, and whichever model provider your local coding agent harness uses.",
       ],
       [
         "Where are bot tokens stored on macOS, Windows, and Linux?",
@@ -640,13 +637,13 @@ export const securityPage = {
       "Mingle 的本地安全架构说明：无 Mingle 服务端、纯本机出站官方接口、控制台仅监听 127.0.0.1、系统钥匙串存凭据、公开平台陌生人审批与 MIT 开源可审计。",
     eyebrow: "架构与安全",
     h1: "完全跑在你自己的电脑上，<br><span>没有需要信任的 Mingle 服务器。</span>",
-    lead: "Mingle 是运行在你本机的开源程序——没有 Mingle 后端、没有云端中转、没有账号体系、没有遥测。下面完整列出数据流向、凭据存储与防滥用权限机制。",
-    metaNote: "仅监听 127.0.0.1 · 系统钥匙串 / DPAPI / Secret Service · 零遥测 · MIT 开源",
+    lead: "Mingle 是运行在你本机的开源程序——聊天不经过任何 Mingle 后端，没有云端中转、没有账号体系。下面完整列出数据流向、凭据存储与防滥用权限机制。",
+    metaNote: "仅监听 127.0.0.1 · 系统钥匙串 / DPAPI / Secret Service · 无聊天中转 · MIT 开源",
     factsEyebrow: "可核验的架构事实",
     factsTitle: "安全模型一览。",
     factsHeaders: ["维度", "Mingle 的实际做法"],
     factsRows: [
-      ["Mingle 云端服务器", "不存在。没有 Mingle 服务端、没有中转节点、没有账号，也没有埋点或遥测。"],
+      ["Mingle 云端服务器", "聊天链路上不存在：没有云端中转，也没有 Mingle 账号。"],
       [
         "消息流转路径",
         "聊天软件官方接口 ↔ 你电脑上的 Mingle ↔ 本机 coding agent harness ↔ 你自己的模型提供商。中间不经过任何 Mingle 服务器。",
@@ -700,7 +697,7 @@ export const securityPage = {
     faq: [
       [
         "我的聊天消息、文件或代码会经过 Mingle 的服务器吗？",
-        "不会。Mingle 根本没有服务器。消息只在你使用的聊天软件（如飞书、Slack）、运行 Mingle 的本机电脑，以及你本地 coding agent 所连的模型提供商之间流转。",
+        "不会。聊天不经过任何 Mingle 服务器。消息只在你使用的聊天软件（如飞书、Slack）、运行 Mingle 的本机电脑，以及你本地 coding agent 所连的模型提供商之间流转。",
       ],
       [
         "机器人 token 存在电脑的哪里？",

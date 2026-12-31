@@ -16,7 +16,8 @@ import { createSessionKernel } from "@botiverse/oar/kernel";
 import { eventsOf, promptAndWait, usageOf } from "@botiverse/oar/observe";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { oarHarness, usageWindows } from "../src/harness/harness.ts";
+import { oarHarness, type TurnEnd, usageWindows } from "../src/harness/harness.ts";
+import { harnessIcon } from "../src/harness/icons.ts";
 
 const PROMPT = "Mingle test instructions";
 const ENV = { MINGLE_TEST: "present" };
@@ -111,7 +112,8 @@ describe("harness list", () => {
     // Devin takes the environment but not an appended prompt; Factory Droid takes both.
     expect(list.find((h) => h.id === "devin")?.noEnv).toBeUndefined();
     expect(list.find((h) => h.id === "factory")?.noEnv).toBeUndefined();
-    expect(list.find((h) => h.id === "factory")?.icon).toBeDefined();
+    // Mingle's own mark wins over OAR's.
+    expect(list.find((h) => h.id === "factory")?.icon).toEqual(harnessIcon("factory"));
   });
 
   /** CodeBuddy whose probe answers from `answers` in turn, found at a real file. */
@@ -291,6 +293,31 @@ describe("account usage", () => {
     expect(await harness.accountUsage?.("claude")).toEqual({ kind: "unknown" });
     const { accountUsage: _none, ...rest } = claudeWith({});
     expect(await harnessOf(rest).accountUsage?.("claude")).toEqual({ kind: "unknown" });
+  });
+});
+
+describe("model effort", () => {
+  it("publishes native levels and passes the selection to new and resumed sessions", async () => {
+    const { runtime, sessionSpy } = opencodeAt("2.4.0");
+    const models = [
+      { id: "deep", displayName: "Deep", default: true as const, effortLevels: ["low", "custom"] },
+      { id: "plain" },
+    ];
+    const harness = oarHarness({ require: () => ({ ...runtime, listModels: async () => ({ kind: "ok", models }) }) });
+    expect(await harness.models?.("opencode")).toEqual({
+      kind: "ok",
+      models: [
+        { id: "deep", name: "Deep", isDefault: true, effortLevels: ["low", "custom"] },
+        { id: "plain", name: "plain" },
+      ],
+    });
+    const base = { harness: "opencode", cwd: cwd(), appendSystemPrompt: PROMPT, env: ENV };
+    await harness.open({ ...base, effort: "low" }, events);
+    await harness.open({ ...base, model: "deep", effort: "custom", resume: "s-fixture" }, events);
+    await harness.open({ ...base, effort: null }, events);
+    expect(sessionSpy.mock.calls[0]?.[1]).toMatchObject({ effort: "low" });
+    expect(sessionSpy.mock.calls[1]?.[1]).toMatchObject({ model: "deep", effort: "custom", resume: "s-fixture" });
+    expect(sessionSpy.mock.calls[2]?.[1]).not.toHaveProperty("effort");
   });
 });
 
@@ -804,6 +831,54 @@ describe("stopping work", () => {
     emit({ kind: "turn_started" });
     await opened.dispose();
     expect(ended).toHaveLength(2);
+  });
+
+  it("reclassifies a standalone synthetic transient error banner from completed to failed(provider)", async () => {
+    let emit: (event: Record<string, unknown>) => void = () => {};
+    const runtime = {
+      ...scriptedRuntime({ turn: () => {} }),
+      session: async () =>
+        ({
+          ...fakeSession("s-banner"),
+          events: (fn: (event: Record<string, unknown>) => void) => {
+            emit = fn;
+            return () => {};
+          },
+        }) as unknown as Session,
+    };
+    const ended: TurnEnd[] = [];
+    const opened = await oarHarness({ require: () => runtime }).open(
+      { harness: "scripted", cwd: cwd(), appendSystemPrompt: PROMPT, env: ENV },
+      { ...events, onTurnEnded: (outcome) => ended.push(outcome) },
+    );
+    try {
+      // Bare synthetic location error banner -> provider failure so Mingle retries with backoff
+      emit({ kind: "turn_started", agentPath: [] });
+      emit({
+        kind: "text_delta",
+        agentPath: [],
+        text: "\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n",
+      });
+      emit({ kind: "turn_ended", agentPath: [], outcome: { kind: "completed" } });
+      expect(ended[0]).toEqual({
+        kind: "failed",
+        failure: "provider",
+        reason: "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+      });
+
+      // Normal reply mentioning FAILED_PRECONDITION (with reasoning or normal prose) stays completed
+      emit({ kind: "turn_started", agentPath: [] });
+      emit({ kind: "reasoning", agentPath: [], text: "explaining error" });
+      emit({
+        kind: "text_delta",
+        agentPath: [],
+        text: "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+      });
+      emit({ kind: "turn_ended", agentPath: [], outcome: { kind: "completed" } });
+      expect(ended[1]).toEqual({ kind: "completed" });
+    } finally {
+      await opened.dispose();
+    }
   });
 });
 

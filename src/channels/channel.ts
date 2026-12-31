@@ -236,6 +236,17 @@ export interface InboundMessage {
   readonly attachments: readonly InboundAttachment[];
   /** Platform id of the message this one quotes or replies to. */
   readonly replyTo?: string;
+  /**
+   * Who sent the message this one replies to, where the platform says so: tells a reply to the owner
+   * even when the bot never saw what it replies to (docs/spec.md 4.2 "替我处理").
+   */
+  readonly replyToSender?: string;
+  /**
+   * Platform id of the first message of the reply chain or thread this one is in, where the platform
+   * says so and it is not `replyTo` itself (Feishu's `root_id`, direct chats included). Lets a reply
+   * to a later message in that chain still find the work it is about (docs/spec.md 4.13).
+   */
+  readonly threadRootId?: string;
   /** True when the bot was @-mentioned, or the message replies to one the bot sent. */
   readonly addressedToBot: boolean;
   /**
@@ -270,6 +281,8 @@ export interface OutboundMessage {
   readonly text: string;
   /** Platform id of the message to quote. Ignored, and reported, where unsupported. */
   readonly replyTo?: string;
+  /** Optional platform sender ID of `replyTo` (e.g. DingTalk `senderOpenDingTalkId` for bridged messages). */
+  readonly replyToSender?: string;
   readonly files?: readonly { readonly path: string; readonly name?: string }[];
   /**
    * People the text @-mentions by name. Where `Capabilities.mentions`, the adapter writes each spot
@@ -295,7 +308,13 @@ export interface OutboundMessage {
 export type SendResult =
   | {
       readonly kind: "sent";
+      /** The message to quote it by: the text, where it went out with files. */
       readonly platformId: string;
+      /**
+       * Every message the send became, `platformId` included, where it became more than one (the
+       * text, then each file as a message of its own). A reply to any of them quotes this send.
+       */
+      readonly platformIds?: readonly string[];
       readonly degraded?: readonly Degradation[];
       /**
        * The chat's own ID, when it was addressed another way: a direct chat opened by the person's
@@ -343,6 +362,11 @@ export interface ChannelEvents {
   onState(state: ConnectionState): void;
   /** The bot was added to or removed from a chat. */
   onMembership(change: { readonly chat: ChatRef; readonly joined: boolean }): void;
+  /**
+   * Another bot of this computer's, on the same platform, is in this group (it has the chat). Lets
+   * an adapter know a group has another bot before the platform says so.
+   */
+  hasSiblingInChat?(chatPlatformId: string): boolean;
 }
 
 export type ReactionState = "processing" | "done" | "error" | "none";
@@ -363,12 +387,16 @@ export interface LiveReply {
    * the reply does not stay frozen on its last progress.
    */
   readonly until?: number;
+  /**
+   * Platform id of the message this reply shows in, where it is one people can reply to (a card or
+   * an edited message). A reply to it while it still shows progress, before Mingle has stored it as
+   * a message, reaches the work it shows (docs/spec.md 4.13). Absent where it is not a message.
+   */
+  readonly platformId?: string;
   /** Replace the progress content. Markdown. Best effort. */
   update(markdown: string): Promise<void>;
   /** Replace the content with the final answer and close the reply. `mentions` as in `OutboundMessage`. */
   finish(markdown: string, mentions?: readonly Mention[]): Promise<SendResult>;
-  /** Remove the temporary progress reply cleanly when the answer already landed as its own message. */
-  cancel?(): Promise<void>;
 }
 
 /** One adapter instance per platform. Stateless across bots. */
@@ -434,7 +462,8 @@ export interface ChannelConnection {
   react(chat: ChatRef, platformMessageId: string, state: ReactionState): Promise<void>;
   /**
    * Open a reply that can be rewritten in place (a streaming card, or a message edited
-   * as progress comes in). Absent or returning `undefined` when the platform/chat does not use one.
+   * as progress comes in). Absent where the platform cannot edit what it sent; resolves undefined
+   * for a chat that takes none, where the reaction alone shows the agent at work.
    */
   startLive?(chat: ChatRef, options: LiveOptions): Promise<LiveReply | undefined>;
   /** Best effort; never throws. */

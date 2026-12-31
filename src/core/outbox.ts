@@ -21,9 +21,18 @@ export interface SendRequest {
   readonly text: string;
   /** Mingle message ID to quote. */
   readonly replyTo?: string | undefined;
+  /** Raw platform message ID to quote when the original message is not in Mingle's store (e.g. bridged bot message). */
+  readonly replyToPlatformId?: string | undefined;
+  /** Optional platform sender ID of `replyToPlatformId` (e.g. DingTalk `senderOpenDingTalkId`). */
+  readonly replyToSender?: string | undefined;
   readonly files?: readonly string[] | undefined;
   /** Mingle's own word in the chat, not the agent's answer: it settles none of the chat's messages. */
   readonly notice?: boolean;
+  /**
+   * Mingle answering one message itself (`/stop`, the paused note): it answers that message only,
+   * not what the same person sent before it.
+   */
+  readonly quotedOnly?: boolean;
   /** Sent by the line working on this task (docs/spec.md 4.13): replies to it go back to that line. */
   readonly lineTaskId?: string | undefined;
   /**
@@ -36,6 +45,8 @@ export interface SendRequest {
   /** Internal only: owner explicitly approved an outbound draft. Hard blocks still apply. */
   readonly bypassDraft?: boolean | undefined;
 }
+
+export type Sent = (connectionId: string, chats: readonly string[], platformIds: readonly string[]) => void;
 
 export interface SendReport {
   readonly messages: readonly Message[];
@@ -63,6 +74,8 @@ export class Outbox {
   private readonly queued: (agentId: string, messageId: string) => boolean;
   private readonly memberCache = new Map<string, { readonly members: readonly Sender[]; readonly at: number }>();
   private readonly approvingDrafts = new Set<string>();
+  /** A message went out, under these platform IDs, into a chat known by these platform IDs. */
+  private readonly onSent: Sent | undefined;
 
   constructor(
     store: Store,
@@ -70,7 +83,9 @@ export class Outbox {
     retryDelaysMs: readonly number[] = [1000, 3000, 9000],
     replies?: LiveReplies,
     queued: (agentId: string, messageId: string) => boolean = () => false,
+    onSent?: Sent,
   ) {
+    this.onSent = onSent;
     this.store = store;
     this.live = live;
     this.retryDelaysMs = retryDelaysMs;
@@ -188,15 +203,22 @@ export class Outbox {
               ...(quoted?.platformId ? { replyTo: quoted.platformId } : {}),
             })
           : intoLive;
-        if (result.kind === "sent")
-          result = { ...result, platformId: intoLive.kind === "sent" ? intoLive.platformId : result.platformId };
+        if (result.kind === "sent" && intoLive.kind === "sent" && files)
+          // The answer is the live reply; the files went after it, as messages of their own.
+          result = {
+            ...result,
+            platformId: intoLive.platformId,
+            platformIds: [intoLive.platformId, ...sentIds(result)],
+          };
       } else {
         // The first piece opens the thread; the rest follow it there.
+        const replyPlatformId = quoted?.platformId ?? request.replyToPlatformId;
         result = await this.attempt(live, {
           chat: ref,
           text: chunk,
           ...mentions,
-          ...(i === 0 && quoted?.platformId ? { replyTo: quoted.platformId } : {}),
+          ...(i === 0 && replyPlatformId ? { replyTo: replyPlatformId } : {}),
+          ...(i === 0 && replyPlatformId && request.replyToSender ? { replyToSender: request.replyToSender } : {}),
           ...(opening ? { inThread: request.inThread } : {}),
           ...(i === 0 && quoted && request.inChat ? { inChat: true as const } : {}),
           ...(files ? { files } : {}),
@@ -220,6 +242,7 @@ export class Outbox {
         }
         if (thread) store.setMessageChat(record.id, thread);
         store.setOutboundResult(record.id, "sent", result.platformId);
+        this.recordSent(record.id, chat.connectionId, ref, result.platformId, sentIds(result));
         for (const d of result.degraded ?? []) degraded.add(d);
         sent.push(store.message(record.id) as Message);
         continue;
@@ -227,14 +250,15 @@ export class Outbox {
       if (result.kind === "uncertain") {
         store.setOutboundResult(record.id, "uncertain", null);
         sent.push(store.message(record.id) as Message);
-        if (!request.notice) this.markAnswered(agentId, chat.id, quoted, found.mentions);
+        if (!request.notice) this.markAnswered(agentId, chat.id, quoted, request, found.mentions);
         return report("uncertain");
       }
       const why = result.detail ? ` (${connection.platform}: ${result.detail})` : "";
       if (result.textSent) {
         // The person has the text; only the files are missing. Say so, so nobody sends it twice.
         store.setOutboundResult(record.id, "sent", result.textSent.platformId);
-        if (!request.notice) this.markAnswered(agentId, chat.id, quoted, found.mentions);
+        this.recordSent(record.id, chat.connectionId, ref, result.textSent.platformId, []);
+        if (!request.notice) this.markAnswered(agentId, chat.id, quoted, request, found.mentions);
         throw new MingleError(
           `send_${result.code}`,
           `the text was delivered but the file was not${why}: ${failureNext(result.code, "file")}. ` +
@@ -246,10 +270,24 @@ export class Outbox {
       throw new MingleError(`send_${result.code}`, `${failureNext(result.code, "message")}${why}`, 502);
     }
     if (!request.notice) {
-      this.markAnswered(agentId, chat.id, quoted, found.mentions);
+      this.markAnswered(agentId, chat.id, quoted, request, found.mentions);
       this.maybeRegisterReplyWatch(agentId, connection, chat, text, sent, quoted, found.mentions, request.lineTaskId);
     }
     return report("sent");
+  }
+
+  /**
+   * Every message one send became (the text, then each file) finds the stored message: a reply to
+   * any of them quotes it. Other bots of this computer's learn who sent it.
+   */
+  private recordSent(id: string, connectionId: string, ref: ChatRef, primary: string, all: readonly string[]): void {
+    const others = [...new Set(all)].filter((p) => p && p !== primary);
+    if (others.length) this.store.addMessagePlatformIds(id, others);
+    const chatId = this.store.message(id)?.chatId;
+    const stored = chatId ? this.store.chat(chatId) : undefined;
+    const parent = stored?.parentId ? this.store.chat(stored.parentId)?.platformId : ref.parent?.platformId;
+    const chats = [ref.platformId, ...(parent ? [parent] : [])];
+    this.onSent?.(connectionId, chats, [primary, ...others]);
   }
 
   /** Auto-register a multi-item reply watch on outbound IM sends when Mingle Ding reply-watch is active. */
@@ -523,27 +561,51 @@ export class Outbox {
       result = await live.send(textSent ? { ...message, text: "" } : message);
     }
     if (!textSent) return result;
-    if (result.kind === "sent") return { ...result, platformId: textSent.platformId };
+    if (result.kind === "sent")
+      return { ...result, platformId: textSent.platformId, platformIds: [textSent.platformId, ...sentIds(result)] };
     if (result.kind === "failed") return { ...result, textSent };
     return result;
   }
 
   /**
-   * A reply answers the quoted message; a plain send answers what the agent has seen in that chat.
-   * Not what the harness queued behind the running turn: the model has not read it yet, and once
-   * marked replied a session restart could no longer hand it back, so it would be lost.
+   * A reply answers the quoted message, and what the same person sent just before it in that chat:
+   * a screenshot, then a line about it, answered once under the last one. A plain send answers what
+   * the agent has seen in that chat. Neither answers what the harness queued behind the running
+   * turn: the model has not read it yet, and once marked replied a session restart could no longer
+   * hand it back, so it would be lost.
    */
   private markAnswered(
     agentId: string,
     chatId: string,
     quoted: Message | undefined,
+    request: Pick<SendRequest, "quotedOnly" | "lineTaskId"> = {},
     mentions: readonly Mention[] = [],
   ): void {
     // A send that @-mentions people answers what those people asked, not everyone in the chat:
     // otherwise a message to one person closes another person's live reply with "answered below".
     const to = new Set(mentions.map((m) => m.id));
     const answered = quoted
-      ? this.store.moveInbound([quoted.id], "reply")
+      ? [
+          ...this.store.moveInbound([quoted.id], "reply"),
+          ...this.store.moveInbound(
+            request.quotedOnly
+              ? []
+              : this.store
+                  // Before it in the order stored: one in the same millisecond still came first.
+                  .chatMessages(chatId, 200, quoted.id)
+                  .filter(
+                    (m) =>
+                      m.direction === "in" &&
+                      m.senderId !== null &&
+                      m.senderId === quoted.senderId &&
+                      // A message one line works on is that line's to answer, not another session's.
+                      (m.lineTaskId ?? null) === (request.lineTaskId ?? null) &&
+                      !this.queued(agentId, m.id),
+                  )
+                  .map((m) => m.id),
+            "send",
+          ),
+        ]
       : this.store.moveInbound(
           this.store
             .chatMessages(chatId, 200)
@@ -657,4 +719,9 @@ function sentFile(path: string): { ref: string; name: string; size?: number } {
     size = statSync(path).size;
   } catch {}
   return { ref: path, name: basename(path), ...(size !== undefined ? { size } : {}) };
+}
+
+/** All the messages a send became, the main one included. */
+function sentIds(result: SendResult): readonly string[] {
+  return result.kind === "sent" ? [result.platformId, ...(result.platformIds ?? [])] : [];
 }

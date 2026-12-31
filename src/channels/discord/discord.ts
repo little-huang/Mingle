@@ -588,6 +588,7 @@ export function discordChannel(options: DiscordOptions = {}): Channel {
           const { id } = await post(chat, live.initial, live.replyTo);
           let last = live.initial;
           return {
+            platformId: id,
             update: async (markdown) => {
               if (markdown === last) return;
               last = markdown;

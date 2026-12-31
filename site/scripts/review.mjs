@@ -96,6 +96,7 @@ const configs = [
   ["zh-feishu", "/zh/feishu/", "dark", 390],
   ["en-claude-code", "/claude-code/", "light", 1440],
   ["zh-security", "/zh/security/", "dark", 1440],
+  ["en-security", "/security/", "light", 390],
   ["en-compare", "/compare/", "light", 390],
 ];
 

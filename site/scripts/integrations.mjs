@@ -372,7 +372,7 @@ export const integrations = {
       faq: [
         [
           "Does Mingle send my WeChat messages through a Mingle server?",
-          "No. Mingle has no server, no account and no telemetry. It runs on your own machine and long-polls the official bot interface directly.",
+          "No. Your chats never pass through a Mingle server, and there is no account. It runs on your own machine and long-polls the official bot interface directly.",
         ],
         [
           "Does WeChat support direct messages or group chats?",
@@ -436,7 +436,7 @@ export const integrations = {
         ],
         [
           "Where are my WeCom credentials and company chat data stored?",
-          "Bot credentials are stored only in your OS keychain, and Mingle runs locally on 127.0.0.1 with no Mingle server or telemetry.",
+          "Bot credentials are stored only in your OS keychain, and Mingle runs locally on 127.0.0.1 with no Mingle server in the path of your chats.",
         ],
       ],
     },
@@ -877,7 +877,7 @@ export const integrations = {
         ["同时支持国内版飞书和国际版 Lark 吗？", "支持。适配器基于官方 SDK 实现，采用扫码注册与长连接。"],
         [
           "飞书里的聊天记录和密钥安全吗？",
-          "Mingle 没有自己的服务端、账号和遥测，完全运行在你的电脑上（127.0.0.1），机器人密钥只存在系统钥匙串中，Agent 记忆文件全部留在本地硬盘。",
+          "Mingle 没有账号，聊天不经过任何 Mingle 服务器，完全运行在你的电脑上（127.0.0.1），机器人密钥只存在系统钥匙串中，Agent 记忆文件全部留在本地硬盘。",
         ],
       ],
     },
@@ -925,7 +925,7 @@ export const integrations = {
       faq: [
         [
           "我的微信消息会经过 Mingle 服务器吗？",
-          "不会。Mingle 没有服务器、没有账号、没有遥测，完全运行在你自己的电脑上，直接与官方机器人接口通信。",
+          "不会。聊天不经过任何 Mingle 服务器，也没有账号，Mingle 完全运行在你自己的电脑上，直接与官方机器人接口通信。",
         ],
         [
           "微信支持私聊还是群聊？",
@@ -989,7 +989,7 @@ export const integrations = {
         ],
         [
           "机器人密钥和公司聊天内容会上传到 Mingle 服务器吗？",
-          "不会。Mingle 没有服务端、账号和遥测，完全运行在你的电脑（127.0.0.1）上，凭据只存在系统钥匙串中。",
+          "不会。聊天不经过任何 Mingle 服务器，也没有账号，Mingle 完全运行在你的电脑（127.0.0.1）上，凭据只存在系统钥匙串中。",
         ],
       ],
     },

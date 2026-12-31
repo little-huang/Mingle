@@ -14,7 +14,7 @@ import type {
   PermissionId,
   Platform,
 } from "../channels/channel.ts";
-import { LOCAL_OWNER, type LocalChannel, type LocalFile, localChannel } from "../channels/local/local.ts";
+import { LOCAL_CHAT, LOCAL_OWNER, type LocalChannel, type LocalFile, localChannel } from "../channels/local/local.ts";
 import type { Harness, HarnessInfo, HarnessStatus } from "../harness/harness.ts";
 import { checkEnvironment, runCommand } from "../platform/command.ts";
 import { type NetworkProxyController, type ProxyTestResult, testProxyConnection } from "../platform/net.ts";
@@ -46,7 +46,9 @@ import {
   type Handoff,
   type HearPace,
   type Message,
+  type PendingStandIn,
   type Reminder,
+  type StandIn,
   Store,
   type Task,
   type TaskStatus,
@@ -71,7 +73,15 @@ import { DingWatchdog } from "./ding-watchdog.ts";
 import { checkEnvName, checkEnvValue, decodeEnvValue, encodeEnvValue, envRef } from "./env.ts";
 import { MingleError, notFound } from "./errors.ts";
 import { DingExtraSources } from "./extra-sources.ts";
-import { formatHeard, formatReminder, formatUnmuted, renderMessage } from "./format.ts";
+import {
+  chatNoteLine,
+  formatHeard,
+  formatOwnerBack,
+  formatReminder,
+  formatStandIn,
+  formatUnmuted,
+  renderMessage,
+} from "./format.ts";
 import { checkHandoff, handoffPrompt } from "./handoff.ts";
 import {
   cueIn,
@@ -87,20 +97,37 @@ import {
 } from "./hearing.ts";
 import { createHome, memorySize, readRole, writeRole } from "./home.ts";
 import { slugify } from "./ids.ts";
-import { Lines } from "./lines.ts";
+import { Lines, type LiveStep, MAX_LINES_RANGE } from "./lines.ts";
 import { BACKOFF_MS, type LinkEffect, type LinkEvent, type LinkState, step, stored } from "./link.ts";
 import { accessText, botBrakeNote, LiveReplies, pausedNote, stopNote } from "./live.ts";
 import { renderManual } from "./manual.ts";
 import { Outbox, type SendReport } from "./outbox.ts";
 import type { Paths } from "./paths.ts";
+import { NOTE_MAX_BYTES } from "./people.ts";
+import { quietUntil } from "./quiet.ts";
 import { Remotes, type RemoteTransport } from "./remotes.ts";
 import { formatAmbiguousWatchHint, matchReplyWatchInbound, ReplyWatchScheduler } from "./reply-watch.ts";
+import { Rounds } from "./rounds.ts";
 import { AgentRuntime, type FailureInfo, type TextTrack } from "./runtime.ts";
 import { nextFire } from "./schedule.ts";
+import {
+  forOwner,
+  ownerSpoke,
+  STAND_IN_FOLLOWING,
+  STAND_IN_FRESH_MS,
+  shortWait,
+  standInMode,
+  threadUnder,
+  validMode,
+  validWait,
+} from "./standin.ts";
+import { Telemetry, type TelemetryMode } from "./telemetry.ts";
 import { BotHops, trigger } from "./trigger.ts";
 
 /** Messages before the one a line works for that its brief carries (docs/spec.md 4.13). */
 const LINE_SOURCE_BEFORE = 10;
+/** The longest addition the owner can send a task from the console. */
+const OWNER_TELL_CHARS = 4000;
 /** How much of its thread a line reads when its old conversation could not be resumed (docs/spec.md 4.13). */
 const LINE_THREAD_RECENT = 30;
 export interface OnboardingSession {
@@ -207,6 +234,11 @@ export interface MingleOptions {
   readonly detectSystemProxy?: () => Promise<SystemProxyInfo>;
   /** Override proxy connectivity test (for tests). */
   readonly testProxy?: (url: string) => Promise<ProxyTestResult>;
+  /**
+   * The anonymous daily usage ping (docs/spec.md 9.6). Only the daemon (`mingle start`) passes
+   * this; without it nothing is ever sent, though the owner can still see and set the switch.
+   */
+  readonly telemetry?: { readonly mode: TelemetryMode; readonly fetch?: typeof fetch };
 }
 
 /** Public proxy configuration and live status returned by `/v1/admin/proxy`. Never contains credentials. */
@@ -301,14 +333,23 @@ export function cleanAliases(list: readonly string[], own: readonly (string | nu
 const OWN_SIGN_IN = /(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|BASE_URL|CONFIG_DIR|_HOME)$/;
 
 /** The whole local process: store, agent runtimes, live IM connections, reminders. The HTTP API sits on top. */
+type BrainChange = { harness: boolean; model: boolean; hadSession: boolean };
+
+const mergeBrainChange = (a: BrainChange | undefined, b: BrainChange): BrainChange =>
+  a ? { harness: a.harness || b.harness, model: a.model || b.model, hadSession: a.hadSession || b.hadSession } : b;
+
 export class Mingle {
   readonly remotes: Remotes;
   readonly store: Store;
   readonly outbox: Outbox;
   private readonly replies: LiveReplies;
+  /** Background tasks that had their own progress card (`openTaskCard`), the latest few hundred. */
+  private readonly taskCards = new Set<string>();
   readonly adminToken = randomBytes(24).toString("base64url");
   private apiUrl = "";
   private readonly runtimes = new Map<string, AgentRuntime>();
+  /** Brain changes made while an agent had no runtime (paused), for its next one. */
+  private readonly brainChanges = new Map<string, BrainChange>();
   private readonly live = new Map<string, ChannelConnection>();
   /** Each bot's place in its connection state machine (`link.ts`). */
   private readonly links = new Map<string, Link>();
@@ -317,7 +358,18 @@ export class Mingle {
   private readonly lineTokens = new Map<string, { agentId: string; taskId: string }>();
   /** The agents' lines: tasks worked on in sessions of their own. */
   readonly lines: Lines;
+  /** CLI tokens of isolated rounds (docs/spec.md 4.6): each speaks for its agent, for one round. */
+  private readonly roundTokens = new Map<string, { agentId: string; roundId: string }>();
+  /** Isolated rounds: reminders set with `--isolated`, each in a one-off session. */
+  readonly rounds: Rounds;
   private reminderTimer: NodeJS.Timeout | undefined;
+  /** Fires the next group mention of an owner that comes due (docs/spec.md 4.2 "替我处理"). */
+  private standInTimer: NodeJS.Timeout | undefined;
+  /**
+   * Mentions on the short wait handed to the agent, by group, until that turn ends: the owner
+   * speaking there meanwhile takes it back.
+   */
+  private readonly standing = new Map<string, { agentId: string; messageId: string; chatId: string; at: number }>();
   private wakeTimer: NodeJS.Timeout | undefined;
   private resuming: Promise<void> | undefined;
   private readonly onboardings = new Map<string, OnboardingSession>();
@@ -381,6 +433,8 @@ export class Mingle {
   private readonly deleting = new Set<string>();
 
   readonly options: MingleOptions;
+  /** The anonymous daily usage ping (docs/spec.md 9.6). */
+  readonly telemetry: Telemetry;
   /** The owner's private chat in the console (docs/spec.md 6.9): one connection per agent, built in. */
   readonly localChat: LocalChannel = localChannel();
   /** The chat apps, and the built-in private chat. */
@@ -401,6 +455,12 @@ export class Mingle {
       mkdirSync(dir, { recursive: true });
     }
     this.store = new Store(options.paths.db);
+    this.telemetry = new Telemetry({
+      store: this.store,
+      version: VERSION,
+      mode: options.telemetry?.mode ?? "cli",
+      ...(options.telemetry?.fetch ? { fetch: options.telemetry.fetch } : {}),
+    });
     this.replies = new LiveReplies(
       (line) => this.log(line),
       Date.now,
@@ -412,6 +472,7 @@ export class Mingle {
       options.retryDelaysMs,
       this.replies,
       (agentId, messageId) => this.runtimes.get(agentId)?.isQueued(messageId) ?? false,
+      (connectionId, chats, platformIds) => this.learnedBySiblings(connectionId, chats, platformIds),
     );
     this.lines = new Lines({
       store: this.store,
@@ -446,10 +507,40 @@ export class Mingle {
       source: (task) => this.lineSource(task),
       thread: (task) => this.lineThread(task),
       paused: (id) => this.paused.has(id) || this.deleting.has(id),
-      onActivity: (taskId, kind, detail) => this.replies.activity(lineScope(taskId), kind, detail),
-      onSettled: (taskId, outcome) => {
-        for (const id of this.replies.openForScope(lineScope(taskId))) this.replies.settle(id, outcome);
+      onActivity: (taskId, kind, detail, subject) => {
+        // The line's first step: its work gets a card where the chat has no thread for it.
+        if (kind === "tool") this.openTaskCard(taskId);
+        this.replies.activity(lineScope(taskId), kind, detail, subject);
       },
+      onStep: (taskId, phase, tool, subject) => this.replies.step(lineScope(taskId), phase, tool, subject),
+      onSettled: (taskId, outcome) => {
+        // A line that rests with its task open says why, honestly (docs/spec.md 4.13 "等回复与已暂停"):
+        // it asked and waits for the answer, or it stopped short; not "no reply yet".
+        const task = this.store.taskById(taskId);
+        const open = outcome === "unanswered" && task?.status === "in_progress" && task.lineState !== "ended";
+        if (open && task.waitingFor) this.replies.wait(lineScope(taskId), task.waitingFor);
+        const how = open ? (task.waitingFor ? "asked" : "stalled") : outcome;
+        for (const id of this.replies.openForScope(lineScope(taskId))) this.replies.settle(id, how);
+      },
+      log: (line) => this.log(line),
+    });
+    this.rounds = new Rounds({
+      store: this.store,
+      harness: options.harness,
+      homeDir: (agent) => this.homeDir(agent),
+      manual: (agent, envNames) => renderManual(agent.name, readRole(this.homeDir(agent)), process.platform, envNames),
+      env: (agent, roundId) => {
+        const token = randomBytes(24).toString("base64url");
+        this.roundTokens.set(token, { agentId: agent.id, roundId });
+        return { MINGLE_API: this.apiUrl, MINGLE_TOKEN: token, MINGLE_CLI: this.cliPath };
+      },
+      revoke: (roundId) => {
+        for (const [token, round] of this.roundTokens) if (round.roundId === roundId) this.roundTokens.delete(token);
+      },
+      baseEnv: () => this.harnessProxyEnv(),
+      agentEnv: (id) => this.agentEnv(id),
+      paused: (id) => this.paused.has(id) || this.deleting.has(id) || !this.runtimes.has(id),
+      ...(options.stallMs !== undefined ? { stallMs: options.stallMs } : {}),
       log: (line) => this.log(line),
     });
     this.watchdog = new DingWatchdog({
@@ -495,6 +586,8 @@ export class Mingle {
     // Apply configured or OS network proxy before restoring chat app connections.
     await this.migrateLegacyProxy();
     await this.refreshProxy(true).catch((error) => this.log(`proxy setup failed: ${(error as Error).message}`));
+    // After the proxy, so the ping goes the way every other request does.
+    if (this.options.telemetry) this.telemetry.start();
     // Warm the harness list and the catalog so the console's first look at either does not
     // wait on the probe. One after the other: each starts every harness's executable.
     void this.probeHarnesses()
@@ -560,6 +653,11 @@ export class Mingle {
         this.log(`waiting-messages tick failed: ${(error as Error).message}`);
       }
       try {
+        this.fireStandIns();
+      } catch (error) {
+        this.log(`stand-in tick failed: ${(error as Error).message}`);
+      }
+      try {
         this.tidyMemories();
       } catch (error) {
         this.log(`memory tidy-up tick failed: ${(error as Error).message}`);
@@ -578,6 +676,8 @@ export class Mingle {
         this.log(`extra-sources tick failed: ${(error as Error).message}`);
       });
     }, tick);
+    // Mentions of an owner waiting from before the restart: the ones due meanwhile go now.
+    this.fireStandIns();
     // Timers do not run while the computer sleeps: a tick that comes far later than due means it
     // slept, and its connections are likely dead without knowing it yet (docs/spec.md 7.1).
     const every = this.options.wakeCheckMs ?? 15_000;
@@ -603,6 +703,7 @@ export class Mingle {
       await Promise.all(this.store.connections().map((connection) => this.reconnect(connection.id)));
       this.fireReminders();
       this.resumeWaiting();
+      this.fireStandIns();
     })().finally(() => {
       this.resuming = undefined;
     });
@@ -619,10 +720,13 @@ export class Mingle {
     for (const op of this.checking.values()) op.controller.abort();
     // Stretches waiting to be heard go with it: their timers must not outlive the store.
     for (const chatId of this.hearing.keys()) this.unhear(chatId);
+    clearTimeout(this.standInTimer);
+    this.standInTimer = undefined;
   }
 
   async stop(): Promise<void> {
     this.beginShutdown();
+    this.telemetry.stop();
     // Disconnect management only. Remote daemons keep serving their chat apps.
     this.remotes.close();
     clearInterval(this.reminderTimer);
@@ -642,6 +746,7 @@ export class Mingle {
     await Promise.all([...this.runtimes.values()].map((r) => r.dispose()));
     this.runtimes.clear();
     await this.lines.close();
+    await this.rounds.close();
     await this.checksSettled();
     this.options.proxy?.restore();
     this.store.close();
@@ -950,13 +1055,19 @@ export class Mingle {
   /**
    * Rename the agent or give it another brain. A new harness cannot resume the old one's
    * session, so it starts fresh (MEMORY.md carries what matters); a new model keeps it.
+   * A brain change applies from the next message: idle, it reopens at once; busy, it waits
+   * for the running turn to end instead of interrupting it (docs/spec.md 4.11).
    */
-  async updateAgent(idOrSlug: string, patch: { name?: string; harness?: string; model?: string | null }) {
+  async updateAgent(idOrSlug: string, patch: Partial<Pick<Agent, "name" | "harness" | "model" | "effort">>) {
     const agent = this.agent(idOrSlug);
     const name = patch.name?.trim();
     if (patch.name !== undefined && !name) throw new MingleError("name_required", "give the agent a name");
     const harnessChanged = patch.harness !== undefined && patch.harness !== agent.harness;
+    const modelChanged = patch.model !== undefined && (patch.model || null) !== agent.model;
+    const effort =
+      patch.effort !== undefined ? patch.effort || null : harnessChanged || modelChanged ? null : agent.effort;
     this.store.updateAgent(agent.id, {
+      effort,
       ...(name ? { name } : {}),
       ...(patch.harness !== undefined ? { harness: patch.harness } : {}),
       ...(patch.model !== undefined ? { model: patch.model || null } : {}),
@@ -966,9 +1077,16 @@ export class Mingle {
       // A different brain can be a different account: its quota scope changes with it.
       this.rescope(agent.id);
     }
-    const brainChanged = harnessChanged || (patch.model !== undefined && (patch.model || null) !== agent.model);
-    // The name is in the appended system prompt too, so either change reopens the session.
-    if (brainChanged || (name && name !== agent.name)) await this.runtimes.get(agent.id)?.restart();
+    const runtime = this.runtimes.get(agent.id);
+    if (harnessChanged || modelChanged) {
+      const change = { harness: harnessChanged, model: modelChanged, hadSession: agent.sessionId !== null };
+      if (runtime) runtime.brainChanged(change);
+      else this.brainChanges.set(agent.id, mergeBrainChange(this.brainChanges.get(agent.id), change));
+    }
+    // Brain, effort and name (it is in the appended system prompt) all apply when the session
+    // opens: reopen now if idle, or once the running turn ends, never mid-work (docs/spec.md 4.11).
+    if (harnessChanged || modelChanged || effort !== agent.effort || (name && name !== agent.name))
+      await runtime?.refresh();
     return this.agent(agent.id);
   }
 
@@ -1007,14 +1125,26 @@ export class Mingle {
     if (file && AVATAR_FILE.test(file)) rmSync(join(this.options.paths.avatars, file), { force: true });
   }
 
-  createAgent(input: { name: string; role: string; harness: string; model?: string | null }): Agent {
+  createAgent(input: {
+    name: string;
+    role: string;
+    harness: string;
+    model?: string | null;
+    effort?: string | null;
+  }): Agent {
     const name = input.name.trim();
     if (!name) throw new MingleError("name_required", "give the agent a name");
     const base = slugify(name);
     let slug = base;
     for (let i = 2; this.store.agent(slug) || existsSync(join(this.options.paths.agents, slug)); i++)
       slug = `${base}-${i}`;
-    const agent = this.store.createAgent({ name, slug, harness: input.harness, model: input.model ?? null });
+    const agent = this.store.createAgent({
+      name,
+      slug,
+      harness: input.harness,
+      model: input.model ?? null,
+      effort: input.effort ?? null,
+    });
     createHome(this.homeDir(agent), name, input.role);
     this.addRuntime(agent).start();
     const local = this.ensureLocalChat(agent.id);
@@ -1033,8 +1163,9 @@ export class Mingle {
   async setRole(idOrSlug: string, role: string): Promise<void> {
     const agent = this.agent(idOrSlug);
     writeRole(this.homeDir(agent), role);
-    // The role is part of the appended system prompt; reopen so it takes effect.
-    await this.runtimes.get(agent.id)?.restart();
+    // The role is part of the appended system prompt: it applies from the next message, after
+    // the running turn ends rather than cutting it off (docs/spec.md 4.11).
+    await this.runtimes.get(agent.id)?.refresh();
   }
 
   // -------------------------------------------------------------- agent env
@@ -1111,6 +1242,7 @@ export class Mingle {
     const agent = this.agent(idOrSlug);
     // From here on no check may start for this agent, and what runs is let go.
     this.deleting.add(agent.id);
+    this.brainChanges.delete(agent.id);
     this.abortCheck(agent.id);
     try {
       for (const connection of this.store.connections(agent.id)) await this.removeConnection(connection.id);
@@ -1119,6 +1251,7 @@ export class Mingle {
       }
       await this.runtimes.get(agent.id)?.dispose();
       await this.lines.suspend(agent.id);
+      await this.rounds.stopAll(agent.id);
       await this.closing.get(agent.id);
       this.runtimes.delete(agent.id);
       this.revokeTokens(agent.id);
@@ -1136,11 +1269,12 @@ export class Mingle {
   /** Stop what the agent is doing: its main session's turn and every line's (docs/spec.md 4.13). */
   async stopAgent(idOrSlug: string): Promise<boolean> {
     const agent = this.agent(idOrSlug);
-    const [main, lines] = await Promise.all([
+    const [main, lines, rounds] = await Promise.all([
       this.runtimes.get(agent.id)?.stop() ?? Promise.resolve(false),
       this.lines.stopAll(agent.id),
+      this.rounds.stopAll(agent.id),
     ]);
-    return main || lines;
+    return main || lines || rounds;
   }
 
   /**
@@ -1174,6 +1308,8 @@ export class Mingle {
       "give_up",
     );
     this.store.setSessionId(agent.id, null);
+    // A reset asks for a blank conversation: no carried-over context, nothing on trial.
+    this.brainChanges.delete(agent.id);
     if (!this.paused.has(agent.id)) {
       const replacement = this.addRuntime(this.agent(agent.id));
       // The old session may still be closing; the replacement opens only once it is gone.
@@ -1256,6 +1392,7 @@ export class Mingle {
     this.revokeTokens(agent.id);
     // Its lines stop too, and pick up where they were when it is resumed.
     void this.lines.suspend(agent.id);
+    void this.rounds.stopAll(agent.id);
     for (const id of this.replies.openFor(agent.id)) this.replies.settle(id, "paused");
     const runtime = this.runtimes.get(agent.id);
     this.runtimes.delete(agent.id);
@@ -1279,6 +1416,9 @@ export class Mingle {
       awaiting.map((m) => m.id),
       "pause",
     );
+    // Nor what it was to handle for its owner: the owner sees those themselves.
+    this.store.dropStandIns({ agentId: agent.id });
+    for (const [groupId, s] of this.standing) if (s.agentId === agent.id) this.standing.delete(groupId);
     this.log(`${agent.name} paused`);
     return true;
   }
@@ -1300,11 +1440,12 @@ export class Mingle {
   private revokeTokens(agentId: string): void {
     for (const [token, id] of this.tokens) if (id === agentId) this.tokens.delete(token);
     for (const [token, line] of this.lineTokens) if (line.agentId === agentId) this.lineTokens.delete(token);
+    for (const [token, round] of this.roundTokens) if (round.agentId === agentId) this.roundTokens.delete(token);
   }
 
   /** The agent a CLI token belongs to: its main session's, or one of its lines'. */
   agentForToken(token: string): Agent | undefined {
-    const id = this.tokens.get(token) ?? this.lineTokens.get(token)?.agentId;
+    const id = this.tokens.get(token) ?? this.lineTokens.get(token)?.agentId ?? this.roundTokens.get(token)?.agentId;
     return id ? this.store.agent(id) : undefined;
   }
 
@@ -1339,7 +1480,8 @@ export class Mingle {
       ...(this.options.emptyTurnWaitMs !== undefined ? { emptyTurnWaitMs: this.options.emptyTurnWaitMs } : {}),
       ...(this.options.stallMs !== undefined ? { stallMs: this.options.stallMs } : {}),
       coldStart: { rebuild: coldRebuildFor(this.options.coldStart, agent) },
-      onActivity: (kind, detail) => this.replies.activity(agent.id, kind, detail),
+      onActivity: (kind, detail, subject) => this.replies.activity(agent.id, kind, detail, subject),
+      onStep: (phase, tool, subject) => this.replies.step(agent.id, phase, tool, subject),
       onSettled: (ids, outcome, why) => {
         const note = why && { ...why, harness: this.harnessName(agent.id) };
         for (const id of ids) this.replies.settle(id, outcome, note);
@@ -1363,6 +1505,10 @@ export class Mingle {
       log: (line) => this.log(line),
     });
     this.runtimes.set(agent.id, runtime);
+    // A brain changed while the agent had no runtime (paused) still applies to its next session.
+    const change = this.brainChanges.get(agent.id);
+    if (change) runtime.brainChanged(change);
+    this.brainChanges.delete(agent.id);
     // A wait already holding its sign-in holds this agent too: persisted at once, so a restart
     // restores it even if the agent that reported it has moved to a scope of its own by then.
     this.saveLimitFor(agent.id);
@@ -1886,6 +2032,7 @@ export class Mingle {
           if (state.kind === "error") reported = state.code;
           void this.drive(id, { kind: "reported", state }, gen);
         },
+        hasSiblingInChat: (chatPlatformId) => this.hasSiblingInChat(id, chatPlatformId),
         onMembership: (change) => {
           if (this.links.get(id)?.gen !== gen) return;
           try {
@@ -1989,6 +2136,17 @@ export class Mingle {
 
   // ------------------------------------------------------------------- inbox
 
+  /** Another of this computer's bots on the same platform, online now, is in this group. */
+  private hasSiblingInChat(connectionId: string, chatPlatformId: string): boolean {
+    const platform = this.store.connection(connectionId)?.platform;
+    for (const id of this.live.keys()) {
+      if (id === connectionId || this.store.connection(id)?.platform !== platform) continue;
+      const chat = this.store.chatByPlatformId(id, chatPlatformId);
+      if (chat && chat.kind !== "dm") return true;
+    }
+    return false;
+  }
+
   /** The sender is one of this computer's agents, on a bot that is online now. */
   private isLocalBot(platform: Platform, senderId: string): boolean {
     for (const [id, live] of this.live) {
@@ -1996,6 +2154,63 @@ export class Mingle {
       if (live.bot.id === senderId || live.bot.senderId === senderId) return true;
     }
     return false;
+  }
+
+  /**
+   * The bot of this computer's that sent this group message, by the message's ID: another
+   * connection on the same platform has it stored as sent in the same chat. The name it goes by
+   * there is the bot's name on the platform, or its agent's.
+   */
+  private siblingSent(connection: Connection, inbound: InboundMessage): string | undefined {
+    const chats = [inbound.chat.platformId, ...(inbound.chat.parent ? [inbound.chat.parent.platformId] : [])];
+    for (const id of this.live.keys()) {
+      if (id === connection.id) continue;
+      const other = this.store.connection(id);
+      if (other?.platform !== connection.platform) continue;
+      for (const platformId of chats) {
+        const chat = this.store.chatByPlatformId(id, platformId);
+        const sent = chat && this.store.messageByPlatformId(chat.id, inbound.platformId);
+        if (sent?.direction === "out") return this.siblingName(other);
+      }
+    }
+    return undefined;
+  }
+
+  private siblingName(connection: Connection): string {
+    return connection.botName?.trim() || this.store.agent(connection.agentId)?.name || "";
+  }
+
+  /** A sibling bot is a bot, and goes by its name where the platform gave none (Feishu bots come unnamed). */
+  private learnSibling(contact: Contact, name: string): Contact {
+    let learned = contact;
+    if (!learned.isBot) learned = this.store.setContactBot(learned.id, true) ?? learned;
+    if (name && !learned.name && !learned.alias)
+      learned = this.store.touchContact(learned.connectionId, learned.platformId, name);
+    return learned;
+  }
+
+  /**
+   * The other side of `siblingSent`, for when the platform's event reached a sibling bot before this
+   * send came back with the message's ID: the bots that already took it as an inbound message learn
+   * who sent it now, for every message after.
+   */
+  private learnedBySiblings(connectionId: string, chatPlatformIds: readonly string[], platformIds: readonly string[]) {
+    const connection = this.store.connection(connectionId);
+    if (!connection || !platformIds.length) return;
+    const name = this.siblingName(connection);
+    for (const id of this.live.keys()) {
+      if (id === connectionId || this.store.connection(id)?.platform !== connection.platform) continue;
+      for (const chatPlatformId of chatPlatformIds) {
+        const chat = this.store.chatByPlatformId(id, chatPlatformId);
+        if (!chat || chat.kind === "dm") continue;
+        for (const platformId of platformIds) {
+          const heard = this.store.messageByPlatformId(chat.id, platformId);
+          if (heard?.direction !== "in" || !heard.senderId) continue;
+          const contact = this.store.contactByPlatformId(id, heard.senderId);
+          if (contact && contact.platformId !== this.store.connection(id)?.ownerId) this.learnSibling(contact, name);
+        }
+      }
+    }
   }
 
   /**
@@ -2062,8 +2277,12 @@ export class Mingle {
     if (!connection) return;
     const edit = inbound.edited ? this.receiveEdit(connectionId, inbound) : undefined;
     if (inbound.edited && !edit) return;
+    // Sent by another of this computer's bots: on Feishu each app sees a bot under its own open_id,
+    // so its message ID is how this bot knows it.
+    const sibling = inbound.chat.kind === "dm" ? undefined : this.siblingSent(connection, inbound);
     // A bot by the platform's word, or one of this computer's agents (a GitHub agent is a plain user account).
-    const knownBot = inbound.sender.isBot || this.isLocalBot(connection.platform, inbound.sender.id);
+    const knownBot =
+      inbound.sender.isBot || sibling !== undefined || this.isLocalBot(connection.platform, inbound.sender.id);
     const parent = inbound.chat.parent
       ? this.store.upsertChat({
           connectionId,
@@ -2083,7 +2302,14 @@ export class Mingle {
     // Excluded chats are never read or acted on.
     if (this.store.chatOutboundPolicy(chat.id) === "exclude") return;
     let contact = this.store.touchContact(connectionId, inbound.sender.id, inbound.sender.name);
-    if (!connection.ownerId && chat.kind === "dm" && !knownBot && this.claim(connection, chat, contact, inbound))
+    if (sibling && inbound.sender.id !== connection.ownerId) contact = this.learnSibling(contact, sibling);
+    if (
+      !connection.ownerId &&
+      chat.kind === "dm" &&
+      !knownBot &&
+      !inbound.earlier &&
+      this.claim(connection, chat, contact, inbound)
+    )
       return;
     const ownerId = connection.ownerId;
     this.learnMentioned(connectionId, ownerId, inbound);
@@ -2096,12 +2322,27 @@ export class Mingle {
     const applyDingRules = hasDingCfg || (connection.platform as string) === "dingtalk-personal";
     // A reply in a thread to a message in the chat it hangs off (a Feishu thread under the group's
     // message, docs/spec.md 4.13): the message it quotes is in the parent chat.
-    const quoted = edit?.replyTo
+    const stored = (platformId: string) =>
+      this.store.messageByPlatformId(chat.id, platformId) ??
+      (parent ? this.store.messageByPlatformId(parent.id, platformId) : undefined);
+    // A reply to a live reply still showing progress (or closed with a short note) quotes nothing
+    // Mingle stored: it is about the message that reply answers (docs/spec.md 4.13).
+    const answered = (platformId: string) => {
+      const id =
+        this.replies.answering(connection.agentId, chat.platformId, platformId) ??
+        (parent ? this.replies.answering(connection.agentId, parent.platformId, platformId) : undefined);
+      return id ? this.store.message(id) : undefined;
+    };
+    const quotedStored = edit?.replyTo
       ? this.store.message(edit.replyTo)
       : inbound.replyTo
-        ? (this.store.messageByPlatformId(chat.id, inbound.replyTo) ??
-          (parent ? this.store.messageByPlatformId(parent.id, inbound.replyTo) : undefined))
+        ? stored(inbound.replyTo)
         : undefined;
+    const onLiveReply = !quotedStored && !edit && inbound.replyTo ? answered(inbound.replyTo) : undefined;
+    const quoted = quotedStored ?? onLiveReply;
+    // The start of the reply chain or thread it is in: finds the work when it replies to a later message there.
+    const threadRoot =
+      !edit && inbound.threadRootId ? (stored(inbound.threadRootId) ?? answered(inbound.threadRootId)) : undefined;
     const replyTo = quoted?.id ?? null;
     const ackOnly = applyDingRules && isAckMessage(inbound.text, dingCfg.noise.ackWords);
     const staleBlocked =
@@ -2151,6 +2392,7 @@ export class Mingle {
     }
     const isQuote =
       quoted?.direction === "out" ||
+      onLiveReply !== undefined ||
       (chat.kind !== "dm" && inbound.replyTo !== undefined && inbound.addressedToBot && inbound.mentioned === false);
     const isMention =
       inbound.mentioned === true ||
@@ -2164,8 +2406,10 @@ export class Mingle {
         (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined)
       : inbound.addressedToBot ||
         quoted?.direction === "out" ||
+        onLiveReply !== undefined ||
         (inbound.chat.followUp === true && this.store.lastSpokeAt(chat.id) !== undefined);
     // A message from before the bot joined is the group's past: kept for reading, never answered.
+    const botTurnLimit = (parent ?? chat).botTurnLimit;
     const decision =
       inbound.earlier || noiseSuppressed || dmBlocked
         ? "background"
@@ -2174,6 +2418,10 @@ export class Mingle {
             bot,
             addressed: chat.kind === "dm" ? true : groupAddressed,
             mentioned: isMention || (inbound.mentioned ?? (chat.kind !== "dm" && inbound.addressedToBot)),
+            // A bot replying straight to what the agent sent hands the work back (docs/spec.md 4.2);
+            // talking on in a thread both spoke in is not addressed to either.
+            repliedToMe: quoted?.direction === "out" || onLiveReply !== undefined,
+            botTurnLimit,
             hops: this.botHops.hops(chat.id),
           });
     const triggers = decision === "wake";
@@ -2251,10 +2499,21 @@ export class Mingle {
       // Said once, without quoting or naming the bot as a mention: that would only wake it again.
       const name = contactName(contact) ?? inbound.sender.name;
       void this.outbox
-        .send(connection.agentId, { chatId: chat.id, text: botBrakeNote(connection.platform, name), notice: true })
+        .send(connection.agentId, {
+          chatId: chat.id,
+          text: botBrakeNote(connection.platform, name, botTurnLimit),
+          notice: true,
+        })
         .catch((error) => this.log(`bot brake note failed: ${(error as Error).message}`));
     }
-    if (decision === "background" && !bot && (parent ?? chat).listen) {
+    // The owner speaking in a group answers, or at least saw, what waits there for them.
+    if (owner && group && !edit) this.ownerSpokeIn(group, chat, message, inbound);
+    const standing =
+      decision === "background" &&
+      group !== undefined &&
+      !edit &&
+      this.standInFor(connection, chat, group, contact, owner, bot, message, inbound, quoted);
+    if (decision === "background" && !bot && !standing && (parent ?? chat).listen) {
       this.overhear(connection, chat, parent ?? chat, contact, owner, message);
     }
     if (!triggers || verdict === "drop") return; // Background, or someone the owner refused.
@@ -2281,7 +2540,12 @@ export class Mingle {
       this.pauseNoted.add(chat.id);
       const name = this.store.agent(connection.agentId)?.name ?? "";
       void this.outbox
-        .send(connection.agentId, { chatId: chat.id, text: pausedNote(connection.platform, name), replyTo: message.id })
+        .send(connection.agentId, {
+          chatId: chat.id,
+          text: pausedNote(connection.platform, name),
+          replyTo: message.id,
+          quotedOnly: true,
+        })
         .catch((error) => this.log(`paused note failed: ${(error as Error).message}`));
       return;
     }
@@ -2295,6 +2559,7 @@ export class Mingle {
             chatId: chat.id,
             text: stopNote(connection.platform, stopped),
             replyTo: message.id,
+            quotedOnly: true,
           })
           .catch((error) => this.log(`stop reply failed: ${(error as Error).message}`)),
       );
@@ -2322,7 +2587,7 @@ export class Mingle {
           return t && t.lineState !== null && t.status !== "closed" && t.lineState !== "ended" ? t : undefined;
         })()
       : undefined;
-    const line = this.lineFor(connection.agentId, chat, quoted) ?? watchLine;
+    const line = this.lineFor(connection.agentId, chat, quoted, threadRoot) ?? watchLine;
     if (line) {
       if (live) {
         this.replies.open({
@@ -2332,9 +2597,11 @@ export class Mingle {
           scope: lineScope(line.id),
           platform: connection.platform,
           chat: inbound.chat,
+          groupProgress: place.groupProgress,
           platformMessageId: inbound.platformId,
           senderId,
           connection: live,
+          ownerDm: chat.kind === "dm" && inbound.sender.id === ownerId,
         });
       }
       this.handToLine(line, message.id);
@@ -2349,12 +2616,233 @@ export class Mingle {
         chatId: chat.id,
         platform: connection.platform,
         chat: inbound.chat,
+        groupProgress: place.groupProgress,
         platformMessageId: inbound.platformId,
         senderId,
         connection: live,
+        ownerDm: chat.kind === "dm" && inbound.sender.id === ownerId,
       });
     }
     this.runtimes.get(connection.agentId)?.enqueueMessage(message.id);
+  }
+
+  // ------------------------------------------------------------ stand-in
+
+  /**
+   * A group message to the owner, not to the agent (docs/spec.md 4.2 "替我处理"): where the group
+   * has it on, it waits for the owner to answer it first. True when it now waits, so it is not also
+   * heard as part of a stretch.
+   */
+  private standInFor(
+    connection: Connection,
+    chat: Chat,
+    group: Chat,
+    contact: Contact,
+    owner: boolean,
+    bot: boolean,
+    message: Message,
+    inbound: InboundMessage,
+    quoted: Message | undefined,
+  ): boolean {
+    if (!group.standIn.on || owner || this.stopping || this.paused.has(connection.agentId)) return false;
+    if (!this.channel(connection.platform).groupMessages) return false;
+    const isFor = forOwner({
+      ownerId: connection.ownerId,
+      senderId: inbound.sender.id,
+      mentions: (inbound.mentions ?? []).map((m) => m.id),
+      quotedSender: quoted ? (quoted.direction === "in" ? quoted.senderId : null) : (inbound.replyToSender ?? null),
+      addressed: inbound.addressedToBot,
+    });
+    if (!isFor) return false;
+    // Only someone who could put the agent to work there: the group let in, the person not turned away.
+    const verdict = gate({
+      trust: this.channel(connection.platform).trust ?? "public",
+      askAll: this.store.agent(connection.agentId)?.askAll ?? false,
+      isOwner: false,
+      chatKind: chat.kind,
+      contact: contact.access ?? this.linkedAccess(contact),
+      group: group.access,
+    });
+    if (verdict !== "deliver") return false;
+    // Bots that keep at the owner are held to the same brake as bots that keep at the agent.
+    if (bot) {
+      if (this.botHops.hops(chat.id) >= group.botTurnLimit) return false;
+      this.botHops.woke(chat.id);
+    }
+    const waitMs = group.standIn.waitMs;
+    const added = this.store.addStandIn({
+      messageId: message.id,
+      agentId: connection.agentId,
+      groupId: group.id,
+      chatId: chat.id,
+      askerId: inbound.sender.id,
+      waitMs,
+      dueAt: message.createdAt + waitMs,
+    });
+    if (added) {
+      this.log(
+        `${connection.agentId}: ${message.id} in ${chat.id} is for the owner; handled in ${waitMs / 1000}s unless they answer`,
+      );
+      this.armStandIns();
+    }
+    return added;
+  }
+
+  /**
+   * The owner said something in a group: what waits there for them is theirs (called off), or, on
+   * a long wait and about something else, likely missed (then only the owner hears about it). A
+   * short-wait mention already with the agent is taken back.
+   */
+  private ownerSpokeIn(group: Chat, chat: Chat, message: Message, inbound: InboundMessage): void {
+    const mentions = (inbound.mentions ?? []).map((m) => m.id);
+    for (const waiting of this.store.standInsIn(group.id)) {
+      const asked = this.store.message(waiting.messageId);
+      const verdict = ownerSpoke(waiting, {
+        replyTo: message.replyTo,
+        inItsThread:
+          chat.kind === "thread" &&
+          (chat.id === waiting.chatId || threadUnder(chat.platformId, group.platformId, asked?.platformId ?? null)),
+        mentions,
+      });
+      if (verdict === "cancel") {
+        if (this.store.takeStandIn(waiting.messageId))
+          this.log(`${waiting.agentId}: the owner is on ${waiting.messageId}; not handling it`);
+      } else if (!waiting.missed) {
+        this.store.markStandInMissed(waiting.messageId);
+      }
+    }
+    const handed = this.standing.get(group.id);
+    if (!handed) return;
+    this.standing.delete(group.id);
+    // It already answered there: nothing to take back.
+    if (this.store.firstSpokeAt(handed.chatId, handed.at) !== undefined) return;
+    this.runtimes.get(handed.agentId)?.enqueueText(formatOwnerBack(handed.chatId, handed.messageId), { steer: true });
+  }
+
+  /**
+   * Hand the agent every mention of an owner that came due (docs/spec.md 4.2 "替我处理"), drop
+   * those too stale to act on, and set the timer for the next one. Called by its timer, the
+   * reminder tick and on waking, so a sleep or restart only delays it.
+   */
+  fireStandIns(now = Date.now()): void {
+    if (this.stopping) return;
+    for (const due of this.store.dueStandIns(now)) {
+      try {
+        this.fireStandIn(due, now);
+      } catch (error) {
+        this.log(`stand-in ${due.messageId} failed: ${(error as Error).message}`);
+      }
+    }
+    this.armStandIns();
+  }
+
+  private armStandIns(): void {
+    clearTimeout(this.standInTimer);
+    this.standInTimer = undefined;
+    const next = this.store.nextStandInAt();
+    if (next === undefined || this.stopping) return;
+    // Long waits are also caught by the reminder tick; a timer past ~24 days would overflow.
+    const delay = Math.min(Math.max(0, next - Date.now()), 2 ** 31 - 1);
+    this.standInTimer = setTimeout(() => {
+      this.standInTimer = undefined;
+      try {
+        this.fireStandIns();
+      } catch (error) {
+        this.log(`stand-in timer failed: ${(error as Error).message}`);
+      }
+    }, delay);
+    this.standInTimer.unref?.();
+  }
+
+  private fireStandIn(due: PendingStandIn, now: number): void {
+    // Taken first: whatever happens next, it is handled at most once.
+    if (!this.store.takeStandIn(due.messageId)) return;
+    const message = this.store.message(due.messageId);
+    const chat = this.store.chat(due.chatId);
+    const group = this.store.chat(due.groupId);
+    const connection = chat && this.store.connection(chat.connectionId);
+    const runtime = this.runtimes.get(due.agentId);
+    if (!message || !chat || !group?.standIn.on || !connection?.ownerId || !runtime || this.paused.has(due.agentId))
+      return;
+    if (now - message.createdAt > STAND_IN_FRESH_MS) {
+      this.log(`${due.agentId}: ${message.id} for the owner is over a day old; let go`);
+      return;
+    }
+    const following = this.store.messagesAfter(chat.id, message, STAND_IN_FOLLOWING);
+    const owner = this.store.contactByPlatformId(connection.id, connection.ownerId);
+    const mode = standInMode(group.standIn.mode, due.missed);
+    runtime.enqueueText(
+      formatStandIn(this.store, {
+        message,
+        chat,
+        ownerName: owner ? contactName(owner) : null,
+        waitMs: due.waitMs,
+        mode,
+        missed: due.missed,
+        following,
+        omitted: Math.max(0, this.store.countAfter(chat.id, message) - following.length),
+        ownerTo: this.ownerTo(connection, due.agentId),
+      }),
+      {
+        track: {
+          delivered: () => {},
+          ended: () => {
+            if (this.standing.get(group.id)?.messageId === message.id) this.standing.delete(group.id);
+          },
+        },
+      },
+    );
+    if (shortWait(due.waitMs))
+      this.standing.set(group.id, { agentId: due.agentId, messageId: message.id, chatId: chat.id, at: now });
+    this.log(`${due.agentId}: handling ${message.id} for the owner (${due.missed ? "missed, " : ""}${mode})`);
+  }
+
+  /**
+   * Where the agent reaches the bot's owner privately: their direct chat with the bot; else their
+   * contact, where the bot can open one; else the owner's private chat in the console.
+   */
+  private ownerTo(connection: Connection, agentId: string): string {
+    const ownerId = connection.ownerId as string;
+    const dm = this.store.directChatWith(connection.id, ownerId) ?? this.store.directChat(connection.id, ownerId);
+    if (dm) return dm.id;
+    const contact = this.store.contactByPlatformId(connection.id, ownerId);
+    if (contact && this.live.get(connection.id)?.messageUser) return contact.id;
+    const local = this.ensureLocalChat(agentId);
+    return (
+      this.localChatOf(agentId) ??
+      this.store.upsertChat({ connectionId: local.id, platformId: LOCAL_CHAT, kind: "dm", peerId: LOCAL_OWNER })
+    ).id;
+  }
+
+  /**
+   * The owner sets whether the agent handles what @-mentions them in a group, how long it waits for
+   * them first and how (docs/spec.md 4.2 "替我处理"). Only where the chat app sends the bot every
+   * group message. Turning it off drops what waits there.
+   */
+  setStandIn(idOrSlug: string, chatId: string, patch: Partial<StandIn>): StandIn {
+    const agent = this.agent(idOrSlug);
+    const chat = this.store.agentChat(agent.id, chatId);
+    if (chat?.kind !== "group") throw notFound("chat", chatId);
+    const connection = this.store.connection(chat.connectionId);
+    if (!(connection && this.channel(connection.platform).groupMessages)) {
+      throw new MingleError("listen_unsupported", "this chat app only sends the bot what @-mentions it", 409);
+    }
+    if (patch.waitMs !== undefined && !validWait(patch.waitMs))
+      throw new MingleError("stand_in_invalid", "pick a wait of 15000, 600000 or 7200000 ms");
+    if (patch.mode !== undefined && !validMode(patch.mode))
+      throw new MingleError("stand_in_invalid", 'pick "ask" or "answer" as mode');
+    const next: StandIn = { ...chat.standIn, ...patch };
+    if (next.on && chat.access === null) this.setAccess(agent.id, { chat: chat.id }, "allowed");
+    this.store.setChatStandIn(chat.id, next);
+    if (!next.on) {
+      this.store.dropStandIns({ groupId: chat.id });
+      this.standing.delete(chat.id);
+    }
+    this.armStandIns();
+    this.log(
+      `${agent.name}: owner set ${chat.id} to handle mentions of them ${next.on ? `(${next.mode}, ${next.waitMs / 1000}s)` : "off"}`,
+    );
+    return next;
   }
 
   /**
@@ -2609,6 +3097,15 @@ export class Mingle {
       return;
     }
     const now = Date.now();
+    // Quiet hours (docs/spec.md 4.6): what was only overheard waits for the window's end and goes
+    // then as one stretch. A conversation with the agent (someone @'d or replied to it and goes on)
+    // is not held.
+    const lane = this.book.lane(chatId);
+    const until = lane === "slow" || lane === "ride" ? this.quietUntil(waiting.agentId, now) : undefined;
+    if (until !== undefined) {
+      this.hearAt(waiting.agentId, chatId, until, now);
+      return;
+    }
     const handed = this.book.handOver(
       chatId,
       now,
@@ -2628,7 +3125,10 @@ export class Mingle {
     // starts after the previous hand-over, and an @ or reply to it drops the stretch.)
     const from = stretch.from;
     // Those in a conversation with the agent are never the ones left out.
-    const messages = this.store.backgroundFor(chat.id, from, stretch.engaged, HEAR_MESSAGES);
+    // A mention of the owner waiting for them is not the agent's yet (docs/spec.md 4.2 "替我处理").
+    const messages = this.store
+      .backgroundFor(chat.id, from, stretch.engaged, HEAR_MESSAGES)
+      .filter((m) => !this.store.standIn(m.id));
     const omitted = messages.length < HEAR_MESSAGES ? 0 : this.store.backgroundCount(chat.id, from) - messages.length;
     // The agent spoke after all of it, or only bots are left: nothing new from a person.
     const person = messages.some(
@@ -2649,6 +3149,7 @@ export class Mingle {
     ).length;
     const live = stretch.lane === "fast" || stretch.lane === "steer" ? stretch.engaged : undefined;
     runtime.enqueueText(formatHeard(this.store, chat, messages, { omitted, ...(live ? { live } : {}) }), {
+      chatId: chat.id,
       track: this.timeStretch(waiting.agentId, chat.id, stretch, {
         count: messages.length + omitted,
         first: omitted > 0 ? from : (messages[0]?.createdAt ?? now),
@@ -2904,6 +3405,54 @@ export class Mingle {
     this.store.setAskAll(this.agent(idOrSlug).id, on);
   }
 
+  /** The agent's note on one of its chats (docs/spec.md 5.1 "chat note"); null or empty removes it. */
+  setChatNote(idOrSlug: string, chatId: string, note: unknown): Chat {
+    const agent = this.agent(idOrSlug);
+    const chat = this.store.agentChat(agent.id, chatId);
+    if (!chat) throw notFound("chat", chatId);
+    if (note !== null && typeof note !== "string")
+      throw new MingleError("note_invalid", "pass the note on standard input, or --clear to remove it");
+    const text = note?.replace(/\s+$/, "") || null;
+    if (text && Buffer.byteLength(text, "utf8") > NOTE_MAX_BYTES)
+      throw new MingleError(
+        "note_too_long",
+        `keep the note under ${NOTE_MAX_BYTES} bytes (about 600 Chinese or 2000 English characters); put longer notes in notes/`,
+      );
+    this.store.setChatNote(chat.id, text);
+    return this.store.chat(chat.id) as Chat;
+  }
+
+  /** How many lines the agent may run at once (docs/spec.md 4.13); queued ones start if there is room now. */
+  setMaxLines(idOrSlug: string, max: unknown): void {
+    const agent = this.agent(idOrSlug);
+    if (typeof max !== "number" || !Number.isInteger(max) || max < MAX_LINES_RANGE.min || max > MAX_LINES_RANGE.max)
+      throw new MingleError(
+        "max_lines_invalid",
+        `give a whole number from ${MAX_LINES_RANGE.min} to ${MAX_LINES_RANGE.max}`,
+      );
+    this.store.setMaxLines(agent.id, max);
+    this.lines.reschedule(agent.id);
+  }
+
+  /**
+   * The agent's quiet hours (docs/spec.md 4.6 "免打扰时段"), `HH:MM-HH:MM` or null. Reminders held by
+   * the old window stay due at its end; heard stretches it held are judged by the new one at once.
+   */
+  setQuietHours(idOrSlug: string, window: string | null): void {
+    const agent = this.agent(idOrSlug);
+    this.store.setQuietHours(agent.id, window);
+    // Stretches held for the old window are judged again now: handed over, or held to the new end.
+    const now = Date.now();
+    for (const [chatId, waiting] of [...this.hearing])
+      if (waiting.agentId === agent.id) this.hearAt(agent.id, chatId, now, now);
+    this.log(`${agent.name}: quiet hours ${window ?? "off"}`);
+  }
+
+  /** When the agent's quiet window, if `at` falls in one, ends. */
+  quietUntil(agentId: string, at = Date.now()): number | undefined {
+    return quietUntil(this.store.agent(agentId)?.quietHours, at);
+  }
+
   /** Switch the daily memory tidy-up (docs/spec.md 4.5) on or off for one agent. */
   setTidy(idOrSlug: string, on: boolean): void {
     this.store.setTidy(this.agent(idOrSlug).id, on);
@@ -2948,7 +3497,12 @@ export class Mingle {
   }
 
   /** A message going back to the agent shows progress again, like a new one. */
-  private reopenReply(agentId: string, message: Message, live: ChannelConnection): void {
+  private reopenReply(
+    agentId: string,
+    message: Message,
+    live: ChannelConnection,
+    task?: { readonly scope: string; readonly title: string; readonly progress: string | null },
+  ): void {
     const chat = this.store.chat(message.chatId);
     const connection = chat && this.store.connection(chat.connectionId);
     if (!chat || !connection || !message.platformId) return;
@@ -2957,8 +3511,11 @@ export class Mingle {
       messageId: message.id,
       agentId,
       chatId: chat.id,
+      ...(task ? { scope: task.scope, title: task.title, progress: task.progress } : {}),
+      ownerDm: chat.kind === "dm" && Boolean(message.senderId) && message.senderId === connection.ownerId,
       platform: connection.platform,
       chat: { platformId: chat.platformId, kind: chat.kind, ...(chat.name ? { name: chat.name } : {}) },
+      groupProgress: (chat.parentId ? this.store.chat(chat.parentId) : chat)?.groupProgress ?? true,
       platformMessageId: message.platformId,
       senderId: bot ? "" : (message.senderId ?? ""),
       connection: live,
@@ -3006,12 +3563,50 @@ export class Mingle {
     if (this.stopping) return;
     for (const reminder of this.store.dueReminders(now)) {
       try {
+        if (this.holdQuiet(reminder, now)) continue;
         if (reminder.check) this.startCheck(reminder, now);
         else this.fireReminder(reminder, now);
       } catch (error) {
         this.log(`reminder ${reminder.id} failed to fire: ${(error as Error).message}`);
       }
     }
+  }
+
+  /**
+   * Quiet hours (docs/spec.md 4.6): a reminder that is not urgent and comes due inside the agent's
+   * window waits for the window's end. Its next time moves there, so a recurring one that would
+   * have fired several times fires once, and then keeps its rule; a check does not run meanwhile,
+   * and one whose deadline passes is told at the window's end. True when it was held.
+   */
+  private holdQuiet(reminder: Reminder, now: number): boolean {
+    if (reminder.urgent) return false;
+    const until = this.quietUntil(reminder.agentId, now);
+    if (until === undefined) return false;
+    if (reminder.check) this.abortCheck(reminder.agentId, reminder.id);
+    if (reminder.nextFireAt !== until) this.store.markReminderDue(reminder.id, until);
+    return true;
+  }
+
+  /**
+   * Hand a reminder that fired to the agent: into its main session, or, set with `--isolated`, into
+   * a one-off round of its own (docs/spec.md 4.6) whose conversation is never resumed. False when the
+   * agent cannot take it now (paused, or no runtime).
+   */
+  private deliverReminder(reminder: Reminder, text: string, chat: boolean): boolean {
+    const runtime = this.runtimes.get(reminder.agentId);
+    if (!runtime) return false;
+    if (!reminder.isolated) {
+      runtime.enqueueText(text, chat && reminder.chatId ? { chatId: reminder.chatId } : {});
+      return true;
+    }
+    const note = reminder.chatId ? chatNoteLine(this.store, reminder.chatId)?.text : undefined;
+    const started = this.rounds.start(
+      reminder.agentId,
+      reminder.id,
+      [isolatedPreface(reminder), text, note ?? ""].filter(Boolean).join("\n\n"),
+    );
+    if (!started) this.log(`reminder ${reminder.id}: its isolated round is still running; skipped this one`);
+    return true;
   }
 
   private fireReminder(reminder: Reminder, now: number): void {
@@ -3024,13 +3619,9 @@ export class Mingle {
       }
     }
     this.store.markReminderFired(reminder.id, now, next);
-    const runtime = this.runtimes.get(reminder.agentId);
-    if (!runtime) {
-      // A paused or deleted agent has no runtime: the reminder fired but goes nowhere.
+    // A paused or deleted agent has no runtime: the reminder fired but goes nowhere.
+    if (!this.deliverReminder(reminder, formatReminder(reminder, now, this.reminderQuote(reminder)), true))
       this.log(`reminder ${reminder.id} fired but agent ${reminder.agentId} has no runtime`);
-      return;
-    }
-    runtime.enqueueText(formatReminder(reminder, now, this.reminderQuote(reminder)));
   }
 
   /**
@@ -3038,7 +3629,7 @@ export class Mingle {
    * own variables (`checkEnvironment`) — never the agent's secret variables and never arbitrary
    * `process.env`, so the command cannot speak as the agent or be handed credentials by accident.
    */
-  async runCheck(agentId: string, command: string, signal?: AbortSignal): Promise<CheckOutcome> {
+  async runCheck(agentId: string, command: string, signal?: AbortSignal, match?: string | null): Promise<CheckOutcome> {
     const agent = this.store.agent(agentId);
     if (!agent) throw notFound("agent", agentId);
     const result = await runCommand(command, {
@@ -3048,7 +3639,7 @@ export class Mingle {
       maxOutputBytes: CHECK_MAX_OUTPUT,
       ...(signal ? { signal } : {}),
     });
-    return outcome(result);
+    return outcome(result, match);
   }
 
   /**
@@ -3057,13 +3648,13 @@ export class Mingle {
    * cancelled probe always fails, so a reminder is never registered from a run that was let go —
    * even if the agent was resumed while it ran.
    */
-  probeCheck(agentId: string, command: string): Promise<CheckOutcome> {
+  probeCheck(agentId: string, command: string, match?: string | null): Promise<CheckOutcome> {
     if (this.stopping || this.paused.has(agentId) || this.deleting.has(agentId) || !this.store.agent(agentId)) {
       return Promise.resolve({ ok: false, error: "was cancelled" });
     }
     const key = `probe:${agentId}:${++this.probeSeq}`;
     const controller = new AbortController();
-    const run = this.runCheck(agentId, command, controller.signal)
+    const run = this.runCheck(agentId, command, controller.signal, match)
       .catch((): CheckOutcome => ({ ok: false, error: "could not run" }))
       // A pause, delete or shutdown that landed while it ran voids the result: the caller must
       // not register a reminder from a run that was let go, even across a fast resume.
@@ -3116,13 +3707,13 @@ export class Mingle {
       // Its time is up: it ends, and the agent hears once, so whoever was waiting is not left hanging.
       this.abortCheck(reminder.agentId, reminder.id);
       this.store.markReminderFired(reminder.id, now, null);
-      const runtime = this.runtimes.get(reminder.agentId);
-      if (!runtime) return;
-      runtime.enqueueText(
+      this.deliverReminder(
+        reminder,
         formatReminder(reminder, now, this.reminderQuote(reminder), {
           state: "expired",
           text: expiredText(reminder.id),
         }),
+        false,
       );
       return;
     }
@@ -3136,7 +3727,7 @@ export class Mingle {
     this.store.markReminderDue(reminder.id, next);
     const command = check.command;
     const controller = new AbortController();
-    const run = this.runCheck(reminder.agentId, command, controller.signal)
+    const run = this.runCheck(reminder.agentId, command, controller.signal, check.match)
       .catch((): CheckOutcome => ({ ok: false, error: "could not run" }))
       .then((result) => this.finishCheck(reminder.agentId, reminder.id, result, Date.now(), controller.signal))
       .catch((error) => this.log(`reminder ${reminder.id} check failed: ${(error as Error).message}`))
@@ -3162,16 +3753,21 @@ export class Mingle {
     const check = reminder.check;
     // Past its deadline between two ticks, a change is no news: the deadline ends it, not this.
     if (check.until !== null && at >= check.until) return;
+    // Quiet hours began while it ran: dropped like a paused agent's, so the check at the window's
+    // end sees the change (or the failures) again.
+    if (!reminder.urgent && this.quietUntil(agentId, at) !== undefined) return;
     const runtime = this.runtimes.get(agentId);
     if (!result.ok) {
       const failures = this.store.recordCheckFailure(reminder.id, at, result.error);
       this.log(`reminder ${reminder.id} check failed (${failures} in a row)`);
-      if (failures === CHECK_FAILURES_TOLD && runtime) {
-        runtime.enqueueText(
+      if (failures === CHECK_FAILURES_TOLD) {
+        this.deliverReminder(
+          reminder,
           formatReminder(reminder, at, this.reminderQuote(reminder), {
             state: "failing",
             text: failingText(failures, result.error, reminder.id),
           }),
+          false,
         );
       }
       return;
@@ -3180,12 +3776,20 @@ export class Mingle {
       this.store.recordCheck(reminder.id, at, { ...result, fired: false, ended: false });
       return;
     }
+    // With `--match`, a change into an output that does not match is kept as the new baseline
+    // without waking the agent: when it later changes into one that matches, that is a change too.
+    if (check.match && result.matched !== true) {
+      this.store.recordCheck(reminder.id, at, { ...result, fired: false, ended: false, moved: true });
+      return;
+    }
     this.store.recordCheck(reminder.id, at, { ...result, fired: true, ended: check.once });
-    runtime.enqueueText(
+    this.deliverReminder(
+      reminder,
       formatReminder(reminder, at, this.reminderQuote(reminder), {
         state: "changed",
         text: changedText(result.output),
       }),
+      true,
     );
   }
 
@@ -3211,7 +3815,7 @@ export class Mingle {
    * The owner closes an open task from the console (docs/spec.md 4.6). False when it was already
    * done or closed. The agent hears it with its next input.
    */
-  closeTask(idOrSlug: string, taskId: string): boolean {
+  closeTask(idOrSlug: string, taskId: string, by: "owner" | "agent" = "owner"): boolean {
     const agent = this.agent(idOrSlug);
     const task = this.store.task(agent.id, taskId);
     if (!task) throw notFound("task", taskId);
@@ -3219,22 +3823,107 @@ export class Mingle {
     if (task.status === "done" || task.status === "closed")
       return Boolean(task.lineState && task.lineState !== "ended");
     this.store.setTaskStatus(agent.id, task.id, "closed");
-    this.store.addOwnerNote(
-      agent.id,
-      `[mingle] The owner closed task ${task.id} (${quoteNote(task.title)}) in the console. Stop working on it.`,
-    );
-    this.log(`${agent.name}: owner closed task ${task.id}`);
+    // The agent stopped it itself (`task stop`): it knows; only the owner's stop needs telling.
+    if (by === "owner")
+      this.store.addOwnerNote(
+        agent.id,
+        `[mingle] The owner closed task ${task.id} (${quoteNote(task.title)}) in the console. Stop working on it.`,
+      );
+    this.log(`${agent.name}: ${by} closed task ${task.id}`);
     return true;
+  }
+
+  /** What a task's line is doing this moment, while a turn is under way (docs/spec.md 4.13 "任务详情"). */
+  lineLive(taskId: string): LiveStep | undefined {
+    return this.lines.live(taskId);
+  }
+
+  /**
+   * The owner adds something to a task's work from the console (docs/spec.md 4.13 "任务详情"): it
+   * goes into the line's turn under way, or wakes it, the way a follow-up in its thread does; the
+   * main session is not interrupted. Kept with the task as its record.
+   */
+  ownerTellTask(idOrSlug: string, taskId: string, text: string): Task {
+    const agent = this.agent(idOrSlug);
+    const task = this.store.task(agent.id, taskId);
+    if (!task) throw notFound("task", taskId);
+    const words = text.trim();
+    if (!words) throw new MingleError("text_required", "say what to add to the task");
+    if (words.length > OWNER_TELL_CHARS)
+      throw new MingleError("text_too_long", `keep it under ${OWNER_TELL_CHARS} characters`);
+    if (!task.lineState) throw new MingleError("task_no_line", "this task is a note; nothing works on it to tell", 409);
+    if (task.lineState === "ended" || task.status === "closed")
+      throw new MingleError("task_stopped", "this task was stopped; nothing works on it any more", 409);
+    this.store.addTaskTell(task.id, { at: Date.now(), text: words });
+    if (task.status !== "in_progress") this.store.setTaskStatus(agent.id, task.id, "in_progress");
+    this.lines.wake(task.id, `[mingle] The owner adds this from the console:\n${words}`);
+    this.log(`${agent.name}: owner added to task ${task.id}`);
+    return this.store.task(agent.id, task.id) as Task;
+  }
+
+  /**
+   * The owner wakes work that rests unfinished (docs/spec.md 4.13 "等回复与已暂停"): its line stopped
+   * without finishing or saying what it waits for, or the owner will not wait for that any more.
+   */
+  continueTask(idOrSlug: string, taskId: string): Task {
+    const agent = this.agent(idOrSlug);
+    const task = this.store.task(agent.id, taskId);
+    if (!task) throw notFound("task", taskId);
+    if (task.lineState !== "idle" || task.status === "closed" || task.status === "done")
+      throw new MingleError("task_not_paused", "only unfinished work that is not running can be continued", 409);
+    if (task.status !== "in_progress") this.store.setTaskStatus(agent.id, task.id, "in_progress");
+    this.lines.wake(
+      task.id,
+      task.waitingFor
+        ? `[mingle] The owner asked you from the console to go on without waiting for: ${task.waitingFor}. Continue where you left off and finish the task.`
+        : "[mingle] The owner asked you from the console to continue. Continue where you left off and finish the task.",
+    );
+    this.log(`${agent.name}: owner continued task ${task.id}`);
+    return this.store.task(agent.id, task.id) as Task;
+  }
+
+  /** The owner starts a task whose line stopped with an error again, from where it was. */
+  retryTask(idOrSlug: string, taskId: string): Task {
+    const agent = this.agent(idOrSlug);
+    const task = this.store.task(agent.id, taskId);
+    if (!task) throw notFound("task", taskId);
+    if (task.lineState !== "error" || task.status === "closed")
+      throw new MingleError("task_not_failed", "only work that stopped with an error can be tried again", 409);
+    if (task.status !== "in_progress") this.store.setTaskStatus(agent.id, task.id, "in_progress");
+    this.lines.wake(
+      task.id,
+      `[mingle] The owner asked you to try this task again from the console. It stopped with: ${task.lineError ?? "an error"}. Continue where you left off.`,
+    );
+    this.log(`${agent.name}: owner retried task ${task.id}`);
+    return this.store.task(agent.id, task.id) as Task;
   }
 
   // ------------------------------------------------------------------- lines
 
-  /** The line a message about earlier work belongs to: by what it replies to, or the thread it is in. */
-  private lineFor(agentId: string, chat: Chat, quoted: Message | undefined) {
-    const task =
-      (quoted ? this.store.lineOfMessage(agentId, quoted.id) : undefined) ??
-      (chat.kind === "thread" ? this.store.lineOfChat(agentId, chat.id) : undefined);
-    return task && task.status !== "closed" && task.lineState !== "ended" ? task : undefined;
+  /**
+   * The line a message about earlier work belongs to: by what it replies to, the start of the reply
+   * chain or thread it is in (a Feishu direct chat's reply thread), or the thread chat it is in.
+   */
+  private lineFor(agentId: string, chat: Chat, quoted: Message | undefined, threadRoot?: Message) {
+    const open = (task: Task | undefined) =>
+      task && task.status !== "closed" && task.lineState !== "ended" ? task : undefined;
+    return (
+      open(this.lineOfReply(agentId, quoted)) ??
+      open(this.lineOfReply(agentId, threadRoot)) ??
+      open(chat.kind === "thread" ? this.store.lineOfChat(agentId, chat.id) : undefined)
+    );
+  }
+
+  /**
+   * The line a message is part of. The agent's own reply that belongs to no line (the acknowledgement
+   * of work it handed to a line, often the live reply itself) counts as part of the line of the
+   * message it answered.
+   */
+  private lineOfReply(agentId: string, message: Message | undefined): Task | undefined {
+    if (!message) return undefined;
+    const task = this.store.lineOfMessage(agentId, message.id);
+    if (task || message.direction !== "out" || !message.replyTo) return task;
+    return this.store.lineOfMessage(agentId, message.replyTo);
   }
 
   /**
@@ -3244,28 +3933,49 @@ export class Mingle {
   private lineSource(task: Task): string {
     const message = task.fromMessage ? this.store.message(task.fromMessage) : undefined;
     const agent = this.store.agent(task.agentId);
-    if (!message || !agent) return "";
+    if (!agent) return "";
     const render = (m: Message) => renderMessage(this.store, m, { agentName: agent.name });
+    const note = task.fromChat ? this.chatNoteLine(task.fromChat) : "";
+    // Started for a chat, not a message (a reminder's work): what was said there lately.
+    if (!message) {
+      if (!task.fromChat || task.fromMessage) return "";
+      const recent = this.store.chatMessages(task.fromChat, LINE_SOURCE_BEFORE).map(render).filter(Boolean);
+      return [
+        note,
+        recent.length ? `What was said lately in ${task.fromChat}, oldest first:\n${recent.join("\n")}` : "",
+        this.lineWhere(task),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
     const before = this.store.chatMessages(message.chatId, LINE_SOURCE_BEFORE, message.id).map(render).filter(Boolean);
     const parts = [`The message this work is for:\n${render(message)}`];
     if (before.length) parts.unshift(`What was said before it in that chat, oldest first:\n${before.join("\n")}`);
     parts.push(`For more, read the chat: "$MINGLE_CLI" message read ${message.chatId} --around ${message.id}`);
+    if (note) parts.push(note);
     parts.push(this.lineWhere(task));
     return parts.join("\n\n");
   }
 
   /** Where the line talks about its work (docs/spec.md 4.13): its thread, one about to open, or nowhere. */
   private lineWhere(task: Task): string {
+    if (!task.fromMessage)
+      return `[mingle] This work was started for chat ${task.threadChat ?? task.fromChat}, not for a message: "message send" posts there. Send only what that chat should see (the result, or a question), and say how far you are with "$MINGLE_CLI" task status.`;
     if (task.threadChat)
       return `[mingle] This work has a thread: ${task.threadChat}. "message send" goes there; talk there as the work goes, and reply to ${task.fromMessage} only with the result.`;
     return this.canOpenThread(task)
       ? `[mingle] Your first "message send" opens a thread under ${task.fromMessage} for this work; talk there as the work goes, and reply to ${task.fromMessage} only with the result.`
-      : '[mingle] This chat has no threads: do not post progress in it. Say how far you are with "$MINGLE_CLI" task status instead; message send only to ask the person something.';
+      : '[mingle] This chat has no threads: do not post progress in it. Say how far you are with "$MINGLE_CLI" task status instead (it shows on your progress card and in the console); message send only to ask the person something.';
+  }
+
+  /** The agent's note on a chat, for a line's brief: a line opens its own session, so it always comes. */
+  private chatNoteLine(chatId: string): string {
+    return chatNoteLine(this.store, chatId)?.text ?? "";
   }
 
   /** A reply to the message this work is for can open a thread under it (docs/spec.md 4.13). */
   canOpenThread(task: Task): boolean {
-    if (task.threadChat) return false;
+    if (task.threadChat || !task.fromMessage) return false;
     const chat = task.fromChat ? this.store.chat(task.fromChat) : undefined;
     return Boolean(chat?.kind === "group" && this.live.get(chat.connectionId)?.capabilities().threads);
   }
@@ -3297,8 +4007,35 @@ export class Mingle {
   /** The agent starts a line for work that takes a while (docs/spec.md 4.13). */
   runTask(
     agentId: string,
-    input: { title: string; from: string; brief: string; harness?: string | null; model?: string | null },
+    input: {
+      title: string;
+      from?: string;
+      chat?: string;
+      brief: string;
+      harness?: string | null;
+      model?: string | null;
+    },
   ): Task {
+    // For a chat, not a message: a reminder's work has no message to answer (docs/spec.md 4.13).
+    if (!input.from) {
+      const chat = input.chat ? this.store.agentChat(agentId, input.chat) : undefined;
+      if (!chat) throw notFound("chat", input.chat ?? "");
+      const task = this.store.createLineTask({
+        agentId,
+        title: input.title,
+        fromMessage: null,
+        fromChat: chat.id,
+        brief: input.brief,
+        threadChat: chat.kind === "thread" ? chat.id : null,
+        lineHarness: input.harness ?? null,
+        lineModel: input.model ?? null,
+      });
+      this.log(
+        `${this.store.agent(agentId)?.name ?? agentId}: line ${task.id}${task.lineHarness ? ` [${task.lineHarness}]` : ""} for chat ${chat.id}`,
+      );
+      this.lines.start(task);
+      return this.store.task(agentId, task.id) as Task;
+    }
     const message = this.store.agentMessage(agentId, input.from);
     if (!message) throw notFound("message", input.from);
     // One message, one line: a second would answer the same person beside the first, as the same agent.
@@ -3325,6 +4062,8 @@ export class Mingle {
       `${this.store.agent(agentId)?.name ?? agentId}: line ${task.id}${task.lineHarness ? ` [${task.lineHarness}]` : ""} for ${message.id}`,
     );
     this.lines.start(task);
+    // Acknowledged before the task was started: its card opens now.
+    this.openTaskCard(task.id);
     return this.store.task(agentId, task.id) as Task;
   }
 
@@ -3364,11 +4103,54 @@ export class Mingle {
     if (how.progress && said) this.store.updateLine(task.id, { progress: firstLine(said) });
   }
 
-  /** A line says how far it is, where it has no thread to say it in: the console shows it. */
+  /**
+   * A background task in a chat with no thread for it (a direct chat, a group without threads) gets
+   * a progress card of its own once the main session has acknowledged it (docs/spec.md 4.13): the
+   * line's steps, `task status` and `task wait` show there, and its answer takes the card's place.
+   */
+  openTaskCard(taskId: string): void {
+    // Once per task: after its answer took the card's place, a last `task done` opens no new one.
+    if (this.taskCards.has(taskId)) return;
+    const task = this.store.taskById(taskId);
+    if (!task?.fromMessage || task.threadChat || task.status !== "in_progress") return;
+    if (task.lineState === "ended" || task.lineState === "error" || this.canOpenThread(task)) return;
+    // The main session's own card for the message is still open: this one opens after its answer.
+    if (this.replies.isOpen(task.fromMessage)) return;
+    const scope = lineScope(task.id);
+    if (this.replies.openForScope(scope).length > 0) return;
+    const message = this.store.message(task.fromMessage);
+    const chat = message && this.store.chat(message.chatId);
+    const live = chat && this.live.get(chat.connectionId);
+    if (!message || !live) return;
+    this.taskCards.add(task.id);
+    while (this.taskCards.size > TASK_CARDS_KEPT) {
+      const oldest = this.taskCards.values().next().value;
+      if (oldest === undefined) break;
+      this.taskCards.delete(oldest);
+    }
+    this.reopenReply(task.agentId, message, live, { scope, title: task.title, progress: task.progress });
+  }
+
+  /** A line says how far it is, where it has no thread to say it in: the console shows it, and its card. */
   taskProgress(agentId: string, taskId: string, text: string): Task {
     const task = this.store.task(agentId, taskId);
     if (!task) throw notFound("task", taskId);
     this.store.updateLine(task.id, { progress: firstLine(text) });
+    this.replies.progress(lineScope(task.id), firstLine(text));
+    return this.store.task(agentId, task.id) as Task;
+  }
+
+  /**
+   * A line says what it waits for before it can go on (docs/spec.md 4.13 "等回复与已暂停"): it asked
+   * someone and ends its turn until they answer. Kept until it is handed its next input.
+   */
+  taskWait(agentId: string, taskId: string, text: string): Task {
+    const task = this.store.task(agentId, taskId);
+    if (!task) throw notFound("task", taskId);
+    if (task.status === "done" || task.status === "closed")
+      throw new MingleError("task_finished", `${task.id} is ${task.status}; it waits for nothing`, 409);
+    this.store.updateLine(task.id, { waitingFor: firstLine(text) });
+    this.replies.wait(lineScope(task.id), firstLine(text));
     return this.store.task(agentId, task.id) as Task;
   }
 
@@ -3485,9 +4267,22 @@ function firstLine(text: string): string {
   return line.length > 120 ? `${line.slice(0, 119)}…` : line;
 }
 
+/** How many tasks `openTaskCard` remembers having opened a card for. */
+const TASK_CARDS_KEPT = 500;
+
 /** LiveReplies scope key for a task's line, kept separate from the main session and other lines. */
 function lineScope(taskId: string): string {
   return `line:${taskId}`;
+}
+
+/**
+ * What opens an isolated round (docs/spec.md 4.6): where it is, and that saying nothing is fine.
+ */
+function isolatedPreface(reminder: Reminder): string {
+  return [
+    `[mingle] This is an isolated round for reminder ${reminder.id}: a one-off session of your own, apart from your main conversation, closed when this turn ends. Nothing of it is carried into your main conversation.`,
+    `Do what the reminder asks. If nothing needs saying, end the turn without sending anything. If something does, send it yourself with "$MINGLE_CLI" message send or reply. Write into MEMORY.md only what you will need later and could not look up again.`,
+  ].join("\n");
 }
 
 /** A reminder or task in an owner note: one line, short enough to recognise. */

@@ -180,3 +180,32 @@ describe("inbound state in a running Mingle", () => {
     expect(mingle.store.message(id)?.state).toBe("replied");
   });
 });
+
+describe("the activity's order within a chat", () => {
+  it("shows a reply after the message it answers, even within the same millisecond", () => {
+    const store = new Store(":memory:", () => 1_000);
+    try {
+      const agent = store.createAgent({ name: "Alex", slug: "alex", harness: "scripted" });
+      const connection = store.createConnection({ agentId: agent.id, platform: "telegram", secretRef: "s1" });
+      const chatId = store.upsertChat({ connectionId: connection.id, platformId: "1", kind: "dm" }).id;
+      for (const n of [1, 2]) {
+        store.insertInbound({
+          chatId,
+          platformId: `p${n}`,
+          senderId: "u1",
+          senderName: "Zhang San",
+          body: `question ${n}`,
+          attachments: [],
+          replyTo: null,
+          triggers: true,
+          createdAt: 1_000,
+        });
+        store.insertOutbound({ chatId, body: `answer ${n}`, replyTo: null });
+      }
+      const [view] = store.agentConversations(agent.id, { chats: 5, messages: 10 });
+      expect(view?.messages.map((m) => m.body)).toEqual(["question 1", "answer 1", "question 2", "answer 2"]);
+    } finally {
+      store.close();
+    }
+  });
+});

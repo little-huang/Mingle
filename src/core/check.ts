@@ -23,8 +23,47 @@ const MAX_COMMAND = 4000;
 const FOR_HINT = "use a duration up to 90d, or forever: --for 3d, --for 30d, --for forever";
 
 export type CheckOutcome =
-  | { readonly ok: true; readonly hash: string; readonly output: string }
+  | {
+      readonly ok: true;
+      readonly hash: string;
+      readonly output: string;
+      /** Whether the whole output matches the reminder's `--match`; undefined without one. */
+      readonly matched?: boolean;
+    }
   | { readonly ok: false; readonly error: string };
+
+/** The longest `--match` pattern. */
+export const MATCH_MAX = 500;
+
+/**
+ * A `--match` pattern: a JavaScript regular expression, without slashes or flags, at most 500
+ * characters. A pattern that does not compile fails with `match_invalid`.
+ */
+export function checkMatch(value: unknown): string {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text)
+    throw new MingleError("match_required", "give --match a regular expression, like --match 'SUCCESS|FAILURE'");
+  if (text.length > MATCH_MAX)
+    throw new MingleError("match_too_long", `keep the pattern under ${MATCH_MAX} characters`);
+  try {
+    new RegExp(text);
+  } catch (error) {
+    throw new MingleError(
+      "match_invalid",
+      `--match is not a valid regular expression (${(error as Error).message.replace(/^Invalid regular expression: /, "")}); write it without slashes, like --match 'state: (merged|closed)'`,
+    );
+  }
+  return text;
+}
+
+/** Whether the output matches a pattern that `checkMatch` accepted. */
+export function matches(pattern: string, output: string): boolean {
+  try {
+    return new RegExp(pattern).test(output);
+  } catch {
+    return false;
+  }
+}
 
 export function checkCommand(command: unknown): string {
   const text = typeof command === "string" ? command.trim() : "";
@@ -58,7 +97,7 @@ export function checkUntil(value: unknown, now: number): number | null {
  * a timeout, too much output, a cancellation, a spawn failure or the exit code — never the
  * command's standard error or an exception's message, which can carry whatever the tool printed.
  */
-export function outcome(result: CommandResult): CheckOutcome {
+export function outcome(result: CommandResult, match?: string | null): CheckOutcome {
   if (result.killed === "timeout") return { ok: false, error: `timed out after ${CHECK_TIMEOUT_MS / 1000}s` };
   if (result.killed === "output_too_large") return { ok: false, error: "printed more than 1 MiB" };
   if (result.killed === "cancelled") return { ok: false, error: "was cancelled" };
@@ -69,6 +108,7 @@ export function outcome(result: CommandResult): CheckOutcome {
     ok: true,
     hash: createHash("sha256").update(output).digest("hex"),
     output: output.slice(0, CHECK_OUTPUT_KEPT),
+    ...(match ? { matched: matches(match, output) } : {}),
   };
 }
 

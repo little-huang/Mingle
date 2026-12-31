@@ -1,13 +1,19 @@
-// The website as a Worker that only serves static assets: node site/scripts/build.mjs, then
+// The website as a Worker: node site/scripts/build.mjs, then
 // npx wrangler deploy -c site/wrangler.jsonc (see site/README.md).
+// Pages are static assets served at the edge; only /ping runs worker.mjs, which takes
+// Mingle's anonymous daily usage ping into Analytics Engine (docs/spec.md 9.6).
 {
   "name": "mingle-build",
+  "main": "./worker.mjs",
   "compatibility_date": "2026-11-10",
   "assets": {
     "directory": "./dist",
+    "binding": "ASSETS",
     "html_handling": "auto-trailing-slash",
-    "not_found_handling": "404-page"
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/ping"]
   },
+  "analytics_engine_datasets": [{ "binding": "TELEMETRY", "dataset": "mingle_pings" }],
   "routes": [
     { "pattern": "mingle.build", "custom_domain": true },
     { "pattern": "www.mingle.build", "custom_domain": true }

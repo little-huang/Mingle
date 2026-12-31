@@ -1,3 +1,7 @@
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ACK_WORDS,
@@ -14,6 +18,7 @@ import {
   shouldChaseReplyWatch,
   workHoursElapsedMs,
 } from "../src/core/ding-rules.ts";
+import { Store } from "../src/store/store.ts";
 
 describe("ding-rules", () => {
   it("normalizes partial patches and clamps invalid values safely", () => {
@@ -137,5 +142,79 @@ describe("ding-rules", () => {
     expect(merged?.triggers.ownerAliases).toEqual(["我的花名"]);
     expect(merged?.outbound.bannedWords).toEqual(["我的禁词"]);
     expect(parseRulesPreset("not-an-object", localCurrent)).toBeUndefined();
+  });
+
+  it("upgrades legacy Mingle Ding v0.4.24 (v38) and v0.4.26 (v41) databases losslessly to upstream v47", () => {
+    const migrationsDir = join(process.cwd(), "src/store/migrations");
+    const files = readdirSync(migrationsDir)
+      .filter((f) => /^\d+_.+\.sql$/.test(f))
+      .sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+    const latestVersion = Number.parseInt(files.at(-1) as string, 10);
+
+    for (const legacyVersion of [38, 41]) {
+      const dir = mkdtempSync(join(tmpdir(), `mingle-ding-legacy-v${legacyVersion}-`));
+      try {
+        const dbPath = join(dir, "mingle.db");
+        const raw = new DatabaseSync(dbPath);
+        raw.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+        // Apply pure upstream 001..037, then simulate legacy Mingle Ding schema at user_version = 38 or 41
+        // (WITHOUT upstream 038_agent_effort, 039_bot_turn_limit, 040_group_progress, 041_telemetry).
+        for (const f of files) {
+          const v = Number.parseInt(f, 10);
+          if (v > 37) break;
+          raw.exec(readFileSync(join(migrationsDir, f), "utf8"));
+        }
+        raw.exec(`
+          CREATE TABLE agent_ding_config (
+            agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+            config_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          ) STRICT;
+          INSERT INTO agents (id, slug, name, harness, model, created_at, updated_at)
+            VALUES ('a-legacy', 'legacy', 'Legacy Bot', 'codex', 'gpt-5', 1000, 1000);
+          INSERT INTO agent_ding_config (agent_id, config_json, updated_at)
+            VALUES ('a-legacy', '{"listen":{"mode":"poll","intervalMinutes":15}}', 1000);
+          PRAGMA user_version = ${legacyVersion};
+        `);
+        raw.close();
+
+        // Opening with Store must repair missing upstream 038..legacyVersion objects, run remaining migrations,
+        // and preserve existing agent_ding_config data.
+        const store = new Store(dbPath);
+        const version = Number(
+          (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        );
+        expect(version).toBe(latestVersion);
+
+        const agentCols = new Set(
+          (store.db.prepare("PRAGMA table_info(agents)").all() as { name: string }[]).map((r) => r.name),
+        );
+        expect(agentCols.has("effort")).toBe(true);
+        expect(agentCols.has("max_lines")).toBe(true);
+
+        const chatCols = new Set(
+          (store.db.prepare("PRAGMA table_info(chats)").all() as { name: string }[]).map((r) => r.name),
+        );
+        expect(chatCols.has("bot_turn_limit")).toBe(true);
+        expect(chatCols.has("group_progress")).toBe(true);
+
+        const tables = new Set(
+          (store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(
+            (r) => r.name,
+          ),
+        );
+        expect(tables.has("telemetry")).toBe(true);
+        expect(tables.has("reply_watches")).toBe(true);
+        expect(tables.has("message_platform_ids")).toBe(true);
+
+        const { config, explicit } = store.dingConfig("a-legacy");
+        expect(explicit).toBe(true);
+        expect(config.listen.mode).toBe("poll");
+        expect(config.listen.intervalMinutes).toBe(15);
+        store.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 });

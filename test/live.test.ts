@@ -125,6 +125,57 @@ describe("live replies", () => {
     expect(out).toMatchObject({ body: "Saturday is clear.", platformId: live.platformId, state: "sent" });
   });
 
+  it("can use just the final quoted reply in a group and its threads, including retries", async () => {
+    current = await rig(
+      async (t) => {
+        if (!t.input.includes("answer this")) return;
+        for (const id of messageIds(t.input))
+          await runCli(t.options.env as Record<string, string>, ["message", "reply", id], "Done.");
+      },
+      { live: true },
+    );
+    const { agentId, admin, channel, mingle } = current;
+    const { chat } = channel.receive({
+      text: "seed",
+      sender: { id: "b", name: "Report", isBot: true },
+      addressedToBot: false,
+    });
+    const group = await until(() => mingle.store.agentChats(agentId)[0]);
+    const root = `/v1/admin/agents/${agentId}`;
+    const path = `${root}/chats/${group.id}/group-progress`;
+    expect((await admin("GET", `${root}/conversations`)).json).toMatchObject([{ groupProgress: true }]);
+    expect((await admin("PUT", path, { on: "false" })).status).toBe(400);
+    expect((await admin("PUT", path, { on: false })).status).toBe(200);
+    expect(mingle.store.chat(group.id)?.groupProgress).toBe(false);
+    // The scripted harness answers new turns, not messages steered into a still-running CLI reply.
+    const idle = () => mingle.store.agent(agentId)?.status === "idle";
+    const msg = channel.receive({ text: "answer this" });
+    await until(() => channel.sent.length === 1 && idle());
+    expect(channel.sent[0]).toMatchObject({ replyTo: msg.platformId, text: "Done." });
+    expect(channel.reactions).toContain(`${msg.platformId}:done`);
+    const child = channel.receive({
+      text: "answer this",
+      chat: { kind: "thread", platformId: "-100:x", parent: chat },
+    });
+    await until(() => channel.sent.length === 2 && idle());
+    expect(channel.sent[1]?.replyTo).toBe(child.platformId);
+    const quiet = channel.receive({ text: "no response" });
+    const id = await until(() => mingle.store.messageByPlatformId(group.id, quiet.platformId)?.id);
+    await until(() => mingle.store.message(id)?.state === "unanswered" && idle());
+    expect((await admin("POST", `${root}/messages/retry`, { ids: [id] })).json).toMatchObject({ retried: [id] });
+    await until(() => mingle.store.message(id)?.state === "unanswered" && idle());
+    expect(channel.sent).toHaveLength(2);
+    expect(channel.lives).toHaveLength(0);
+    channel.receive({ text: "answer this", chat: { kind: "dm", platformId: "dm" } });
+    await until(() => channel.lives[0]?.final && idle());
+    const dm = mingle.store.agentChats(agentId).find((c) => c.kind === "dm");
+    expect((await admin("PUT", `${root}/chats/${dm?.id}/group-progress`, { on: false })).status).toBe(404);
+    await admin("PUT", path, { on: true });
+    channel.receive({ text: "answer this" });
+    await until(() => channel.lives[1]?.final);
+    expect(channel.lives[1]?.final).toBe("Done.");
+  });
+
   it("closes the live reply with a note when the message goes unanswered", async () => {
     current = await rig(async () => {}, { live: true });
     const { channel } = current;
@@ -724,6 +775,29 @@ describe("live replies the platform stops taking", () => {
     }
   });
 
+  it("finds what a progress card answers only in its own chat and agent (MING-301)", async () => {
+    // Telegram message ids count per chat: the same id in another chat is another message.
+    const conn = {
+      react: async () => {},
+      startLive: async () => ({ platformId: "42", update: async () => {}, finish: async () => ({ kind: "sent" }) }),
+    } as unknown as ChannelConnection;
+    const replies = new LiveReplies();
+    replies.open({
+      messageId: "m1",
+      agentId: "a1",
+      platform: "telegram",
+      chat: { platformId: "chat-a", kind: "dm" },
+      platformMessageId: "41",
+      senderId: "u1",
+      connection: conn,
+    });
+    await until(() => replies.answering("a1", "chat-a", "42"));
+    expect(replies.answering("a1", "chat-a", "42")).toBe("m1");
+    expect(replies.answering("a1", "chat-b", "42")).toBeUndefined();
+    expect(replies.answering("a2", "chat-a", "42")).toBeUndefined();
+    replies.settle("m1", "stopped");
+  });
+
   it("isolates activity and openForScope by scope while keeping openFor agent-wide", async () => {
     vi.useFakeTimers();
     try {
@@ -788,6 +862,41 @@ describe("live replies the platform stops taking", () => {
       await vi.advanceTimersByTimeAsync(1_100);
       expect(lineUpdates.at(-1)).toContain("运行命令");
       expect(mainUpdates.some((u) => u.includes("运行命令"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("chats that take no live reply", () => {
+  it("leaves the answer to the outbox and stops rendering progress (MING-280)", async () => {
+    vi.useFakeTimers();
+    try {
+      let asked = 0;
+      const reactions: string[] = [];
+      const connection = {
+        react: async (_chat: unknown, _id: string, state: string) => void reactions.push(state),
+        startLive: async () => {
+          asked++;
+          return undefined;
+        },
+      } as unknown as ChannelConnection;
+      const replies = new LiveReplies();
+      replies.open({
+        messageId: "m1",
+        agentId: "a1",
+        platform: "feishu",
+        chat: { platformId: "oc_1", kind: "group" },
+        platformMessageId: "om_1",
+        senderId: "ou_1",
+        connection,
+      });
+      replies.activity("a1", "tool", "Bash");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(asked).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await replies.answer("m1", "答案")).toBeUndefined();
+      expect(reactions).toEqual(["processing", "done"]);
     } finally {
       vi.useRealTimers();
     }

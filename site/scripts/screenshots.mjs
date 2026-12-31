@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { harnessIcon } from "../../src/harness/icons.ts";
 import { harnesses as siteHarnesses } from "./harnesses.mjs";
 
 const run = promisify(execFile);
@@ -250,14 +251,18 @@ async function shootHandoff({ url, adminToken, slug, file, lang, theme }) {
   }
 }
 
-// Marks for the site's harnesses, straight from OAR's brand assets ("on-light" / "on-dark", or one
-// file for both), so ones not installed here are covered too. Installed ones are rewritten below.
+// Marks for the site's harnesses: Mingle's own (src/harness/icons.ts), else OAR's brand assets ("on-light" /
+// "on-dark", or one file for both), so ones not installed here are covered too.
 const brands = resolve("node_modules/@botiverse/oar/assets/brands");
 for (const [id] of siteHarnesses) {
-  const file = `${id}.svg`;
+  const own = harnessIcon(id);
   for (const theme of ["light", "dark"]) {
-    const variant = join(brands, `${id}-on-${theme}.svg`);
-    copyFileSync(existsSync(variant) ? variant : join(brands, file), resolve(`site/icons/${id}-${theme}.svg`));
+    const target = resolve(`site/icons/${id}-${theme}.svg`);
+    if (own) writeFileSync(target, decodeURIComponent(own[theme].replace(/^data:image\/svg\+xml,/, "")));
+    else {
+      const variant = join(brands, `${id}-on-${theme}.svg`);
+      copyFileSync(existsSync(variant) ? variant : join(brands, `${id}.svg`), target);
+    }
   }
 }
 
@@ -266,7 +271,7 @@ for (const [lang, c] of Object.entries(copy)) {
   const m = await startMingle(port++);
   try {
     const harnesses = await m.admin("GET", "/v1/admin/harnesses");
-    // The harness marks come from OAR; keep a copy for the site's "brains" row.
+    // Keep a copy of the marks the console shows for the site's "brains" row.
     mkdirSync(resolve("site/icons"), { recursive: true });
     for (const h of harnesses)
       for (const theme of ["light", "dark"])

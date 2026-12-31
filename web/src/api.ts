@@ -308,6 +308,7 @@ export interface AgentView {
   avatar: string | null;
   harness: string;
   model: string | null;
+  effort: string | null;
   status: AgentStatus;
   statusDetail: string | null;
   /** With status "error": auth, quota, billing, model_unavailable, ... or null when unknown. */
@@ -323,6 +324,10 @@ export interface AgentView {
   askAll: boolean;
   /** The daily memory tidy-up while the agent is idle (docs/spec.md 4.5). */
   tidy: boolean;
+  /** How many things it works on at the same time (docs/spec.md 4.13); absent on older hosts. */
+  maxLines?: number;
+  /** Quiet hours, `HH:MM-HH:MM` in the host's local time, or null (docs/spec.md 4.6); absent on older hosts. */
+  quietHours?: string | null;
   requests: AccessRequest[];
   /** Things under way at once besides talking: its lines working or waiting their turn (docs/spec.md 4.13). */
   doing: number;
@@ -362,7 +367,7 @@ export interface ChatUpload {
 }
 
 /** Where a piece of work an agent is doing on the side stands (docs/spec.md 4.13). */
-export type LineState = "running" | "queued" | "waiting" | "done" | "error" | "stopped";
+export type LineState = "running" | "queued" | "waiting" | "paused" | "done" | "error" | "stopped";
 
 /** One chat app account in the agent's address book. */
 export interface ContactAccount {
@@ -482,13 +487,51 @@ export interface Conversation {
   platform: Platform;
   /** A group: whether it hears everything said there. Null where that cannot be set (docs/spec.md 4.2). */
   listen: boolean | null;
+  /** Only on groups, absent on older hosts. */
+  botTurnLimit?: number;
+
   /** A group that hears everything: the pace the agent set, or the slowing in force (docs/spec.md 4.2). */
   hearing: Hearing | null;
+  /** Available for connected group chats that support live replies. */
+  groupProgress?: boolean;
+  /** A group: whether the agent handles what @s the owner there; null where it cannot, absent on older hosts. */
+  standIn?: StandIn | null;
   latestAt: number;
   /** Older messages not shown; read them with `cursor` as `before`. */
   earlier: number;
   cursor: number | null;
   messages: Activity[];
+}
+
+/** A group the agent is in, with its settings, for the agent's settings (DESIGN.md "群聊"). */
+export interface GroupView {
+  chat: { id: string; kind: "group"; name: string | null };
+  platform: Platform;
+  /** The bot that is in the group. */
+  connection: string;
+  /** Whether it hears everything said there; null where the chat app only sends the bot what @s it. */
+  listen: boolean | null;
+  hearing: Hearing | null;
+  /** How many bot turns in a row it answers before waiting for a person; absent on older hosts. */
+  botTurnLimit?: number;
+  /** Whether it shows temporary progress messages; only where the bot is connected and can. */
+  groupProgress?: boolean;
+  /** Whether it handles what @s the owner there (docs/spec.md 4.2); null where it cannot, absent on older hosts. */
+  standIn?: StandIn | null;
+  /** The agent's note on the group: house rules, what stays private; absent on older hosts. */
+  note?: string | null;
+  latestAt: number | null;
+}
+
+/** How the agent handles a group message to the owner the owner leaves unanswered (docs/spec.md 4.2). */
+export type StandInMode = "ask" | "answer";
+export const STAND_IN_WAITS = [15_000, 600_000, 7_200_000] as const;
+export type StandInWait = (typeof STAND_IN_WAITS)[number];
+
+export interface StandIn {
+  on: boolean;
+  waitMs: number;
+  mode: StandInMode;
 }
 
 export interface Harness {
@@ -514,6 +557,7 @@ export interface Model {
   id: string;
   name: string;
   isDefault?: boolean;
+  effortLevels?: string[];
   provider?: string;
   disabled?: string;
 }
@@ -617,11 +661,36 @@ export interface Task {
   summary: string | null;
   /** How far the line is, in one line: the latest it said in its thread, or reported. */
   progress: string | null;
+  /** What its line waits for (someone's answer), while it is "waiting". */
+  waitingFor?: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
   /** The chat it came from. */
   from: { name: string | null; platform: Platform | undefined } | null;
+  /** What its line is on while it runs: the tool running now, or the step it finished last. */
+  step: { tool: string; detail: string } | null;
+}
+
+/** One step a task's line took: a tool, and what it was used on in one line. */
+export interface TaskStep {
+  at: number;
+  tool: string;
+  detail: string;
+}
+
+/** A task in full, for its own page (docs/spec.md 4.13 "任务详情"). */
+export interface TaskDetail extends Task {
+  brief: string | null;
+  /** The message it was started from, as the activity shows messages. */
+  source: Activity | null;
+  actions: TaskStep[];
+  /** What its line is doing this moment, while a turn is under way. */
+  live: { kind: "thinking" | "tool"; tool: string | null; at: number } | null;
+  /** What the owner added from the console. */
+  tells: { at: number; text: string }[];
+  /** What its line said, and what was handed to it, oldest first. */
+  messages: Activity[];
 }
 
 export interface Reminder {
@@ -639,6 +708,16 @@ export interface Reminder {
     lastCheckedAt?: number | null;
     until?: number | null;
   } | null;
+}
+
+/** The anonymous daily usage ping (docs/spec.md 9.6): its switch and exactly what it sends. */
+export interface TelemetryView {
+  active: boolean;
+  enabled: boolean;
+  blockedBy: "test" | "do_not_track" | "mingle_telemetry" | null;
+  url: string;
+  payload: Record<string, string | number>;
+  lastDay: string | null;
 }
 
 export type ProxyMode = "system" | "manual" | "off";
@@ -692,14 +771,14 @@ export const api = {
   answerJob: (id: string, value: string) => call("POST", `/v1/admin/jobs/${id}/answer`, { value }),
   cancelJob: (id: string) => call("DELETE", `/v1/admin/jobs/${id}`),
   models: (harness: string) => call<ModelList>("GET", `/v1/admin/harnesses/${harness}/models`),
-  updateAgent: (id: string, patch: { name?: string; harness?: string; model?: string | null }) =>
+  updateAgent: (id: string, patch: Partial<Pick<AgentView, "name" | "harness" | "model" | "effort">>) =>
     call<AgentView>("PATCH", `/v1/admin/agents/${id}`, patch),
   platforms: (remote?: string) => call<PlatformInfo[]>("GET", "/v1/admin/platforms", undefined, remote),
   setup: (platform: Platform, remote?: string) =>
     call<SetupState>("GET", `/v1/admin/platforms/${platform}/setup`, undefined, remote),
   setupAction: (platform: Platform, action: string, remote?: string) =>
     call<SetupState>("POST", `/v1/admin/platforms/${platform}/setup/${action}`, undefined, remote),
-  createAgent: (input: { name: string; role: string; harness: string; model?: string }) =>
+  createAgent: (input: { name: string; role: string; harness: string; model?: string; effort?: string }) =>
     call<AgentView>("POST", "/v1/admin/agents", input),
   reorderAgents: (ids: string[]) => call<{ ids: string[] }>("PUT", "/v1/admin/agents/order", { ids }),
   setAvatar: (id: string, image: Blob) => call<AgentView>("PUT", `/v1/admin/agents/${id}/avatar`, image),
@@ -732,10 +811,16 @@ export const api = {
       `/v1/admin/agents/${id}/${kind === "contact" ? "contacts" : "chats"}/${targetId}/access`,
       { access },
     ),
+  setBotTurnLimit: (id: string, chatId: string, limit: number) =>
+    call<{ limit: number }>("PUT", `/v1/admin/agents/${id}/chats/${chatId}/bot-turn-limit`, { limit }),
   setListen: (id: string, chatId: string, listen: boolean) =>
     call<{ listen: boolean }>("PUT", `/v1/admin/agents/${id}/chats/${chatId}/listen`, { listen }),
   resetHearing: (id: string, chatId: string) =>
     call<Hearing>("DELETE", `/v1/admin/agents/${id}/chats/${chatId}/hearing`),
+  setStandIn: (id: string, chatId: string, patch: Partial<StandIn>) =>
+    call<StandIn>("PUT", `/v1/admin/agents/${id}/chats/${chatId}/stand-in`, patch),
+  setGroupProgress: (id: string, chatId: string, on: boolean) =>
+    call<{ on: boolean }>("PUT", `/v1/admin/agents/${id}/chats/${chatId}/group-progress`, { on }),
   setHearTier: (id: string, chatId: string, tier: HearTier | null) =>
     call<Hearing>("PUT", `/v1/admin/agents/${id}/chats/${chatId}/hearing`, { tier }),
   /** One name at a time, applied on the server to the list as it is now. */
@@ -744,6 +829,13 @@ export const api = {
   access: (id: string) => call<AccessEntry[]>("GET", `/v1/admin/agents/${id}/access`),
   setAskAll: (id: string, on: boolean) => call<AgentView>("PUT", `/v1/admin/agents/${id}/ask-all`, { on }),
   setTidy: (id: string, on: boolean) => call<AgentView>("PUT", `/v1/admin/agents/${id}/tidy`, { on }),
+  setMaxLines: (id: string, max: number) => call<AgentView>("PUT", `/v1/admin/agents/${id}/max-lines`, { max }),
+  /** `HH:MM-HH:MM`, or null to turn quiet hours off. */
+  setQuietHours: (id: string, window: string | null) =>
+    call<AgentView>("PUT", `/v1/admin/agents/${id}/quiet`, { window }),
+  /** Null or empty removes it. */
+  setChatNote: (id: string, chatId: string, note: string | null) =>
+    call<{ chat: string; note: string | null }>("PUT", `/v1/admin/agents/${id}/chats/${chatId}/note`, { note }),
   contacts: (id: string) => call<ContactEntry[]>("GET", `/v1/admin/agents/${id}/contacts`),
   /** Name, note (on the person) or bot mark; fields left out stay. */
   editContact: (id: string, contactId: string, patch: { name?: string; note?: string; bot?: boolean }) =>
@@ -757,6 +849,7 @@ export const api = {
     call<{ person: string }>("POST", `/v1/admin/agents/${id}/people/link`, { contacts }),
   unlinkContact: (id: string, contact: string) =>
     call<{ ok: true }>("POST", `/v1/admin/agents/${id}/people/unlink`, { contact }),
+  groups: (id: string) => call<GroupView[]>("GET", `/v1/admin/agents/${id}/groups`),
   conversations: (id: string, page?: { chat: string; before: number }) =>
     call<Conversation[]>(
       "GET",
@@ -815,6 +908,14 @@ export const api = {
   work: (id: string) => call<{ tasks: Task[]; reminders: Reminder[] }>("GET", `/v1/admin/agents/${id}/work`),
   /** Stop a reminder for good; the agent hears it with its next input. */
   cancelReminder: (id: string, reminderId: string) => call("DELETE", `/v1/admin/agents/${id}/reminders/${reminderId}`),
+  task: (id: string, taskId: string) => call<TaskDetail>("GET", `/v1/admin/agents/${id}/tasks/${taskId}`),
+  /** Add something to a task's work; its line hears it without interrupting the agent. */
+  tellTask: (id: string, taskId: string, text: string) =>
+    call<Task>("POST", `/v1/admin/agents/${id}/tasks/${taskId}/tell`, { text }),
+  /** Wake work that stopped before finishing, or stop waiting for a reply. */
+  continueTask: (id: string, taskId: string) => call<Task>("POST", `/v1/admin/agents/${id}/tasks/${taskId}/continue`),
+  /** Start work that stopped with an error again. */
+  retryTask: (id: string, taskId: string) => call<Task>("POST", `/v1/admin/agents/${id}/tasks/${taskId}/retry`),
   /** Close an open task; the agent hears it with its next input. */
   closeTask: (id: string, taskId: string) =>
     call<{ changed: boolean }>("POST", `/v1/admin/agents/${id}/tasks/${taskId}/close`),
@@ -885,4 +986,6 @@ export const api = {
     watchId: string,
     patch: { itemId?: string; status?: ReplyWatch["status"]; urgency?: FollowUpUrgency },
   ) => call<{ watch: ReplyWatch }>("PATCH", `/v1/admin/agents/${id}/reply-watches/${watchId}`, patch),
+  telemetry: () => call<TelemetryView>("GET", "/v1/admin/telemetry"),
+  setTelemetry: (enabled: boolean) => call<TelemetryView>("PUT", "/v1/admin/telemetry", { enabled }),
 };

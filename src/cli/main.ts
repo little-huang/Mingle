@@ -3,121 +3,32 @@ import { execFile } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
 import { tailLog } from "../core/logs.ts";
 import { resolvePaths } from "../core/paths.ts";
 import { desktopLogFile } from "../platform/logs.ts";
 import { VERSION } from "../version.ts";
+import {
+  adminClient,
+  agentClient,
+  CliError,
+  type Flags,
+  need,
+  ownerClient,
+  parse,
+  print,
+  readStdin,
+  setJsonMode,
+  time,
+} from "./common.ts";
+import { groupHelp, HELP } from "./help.ts";
+import { type ChatSettings, manageCommand, settingsText } from "./manage.ts";
+import { checkMingleOutboundQuality, outboundMode, resolveTargetForQuality } from "./quality.ts";
 
 /**
  * One command, two audiences:
  * - an agent inside its session (MINGLE_TOKEN set): message, chat, contact, file, task, reminder, whoami, manual;
  * - the owner in a terminal: start, status, agent, connect, disconnect, harnesses.
  */
-
-class CliError extends Error {
-  readonly code: string;
-  readonly next: string;
-  constructor(code: string, next: string) {
-    super(code);
-    this.code = code;
-    this.next = next;
-  }
-}
-
-const OPTIONS = {
-  json: { type: "boolean" },
-  help: { type: "boolean", short: "h" },
-  version: { type: "boolean", short: "v" },
-  file: { type: "string", multiple: true },
-  to: { type: "string" },
-  limit: { type: "string" },
-  before: { type: "string" },
-  around: { type: "string" },
-  since: { type: "string" },
-  in: { type: "string" },
-  out: { type: "string" },
-  from: { type: "string" },
-  all: { type: "boolean" },
-  clear: { type: "boolean" },
-  status: { type: "string" },
-  at: { type: "string" },
-  every: { type: "string" },
-  check: { type: "string" },
-  once: { type: "boolean" },
-  mute: { type: "boolean" },
-  default: { type: "boolean" },
-  for: { type: "string" },
-  by: { type: "string" },
-  chat: { type: "string" },
-  name: { type: "string" },
-  harness: { type: "string" },
-  model: { type: "string" },
-  role: { type: "string" },
-  "role-file": { type: "string" },
-  "remove-home": { type: "boolean" },
-  "no-open": { type: "boolean" },
-  "stop-on-stdin-close": { type: "boolean" },
-  "login-shell-env": { type: "boolean" },
-  port: { type: "string" },
-  agent: { type: "string" },
-  lines: { type: "string" },
-  prompt: { type: "boolean" },
-  bypass: { type: "string" },
-} as const;
-
-type Flags = ReturnType<typeof parse>["values"];
-
-function parse(argv: string[]) {
-  return parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
-}
-
-// ------------------------------------------------------------------- client
-
-async function request<T>(base: string, token: string, method: string, path: string, body?: unknown): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(`${base}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-  } catch {
-    throw new CliError("mingle_not_running", 'Mingle is not running. Start it with "mingle start"');
-  }
-  const type = response.headers.get("content-type") ?? "";
-  const payload = type.includes("json") ? await response.json() : await response.text();
-  if (!response.ok) {
-    const error = payload as { error?: string; next?: string };
-    throw new CliError(error.error ?? `http_${response.status}`, error.next ?? "unexpected response from Mingle");
-  }
-  return payload as T;
-}
-
-function agentClient() {
-  const base = process.env.MINGLE_API;
-  const token = process.env.MINGLE_TOKEN;
-  if (!base || !token) {
-    throw new CliError(
-      "not_in_agent_session",
-      "this command is for agents; it needs MINGLE_API and MINGLE_TOKEN, which Mingle sets in the agent's session",
-    );
-  }
-  return <T>(method: string, path: string, body?: unknown) => request<T>(base, token, method, path, body);
-}
-
-function adminClient() {
-  const paths = resolvePaths();
-  if (!existsSync(paths.runtime)) {
-    throw new CliError("mingle_not_running", 'Mingle is not running. Start it with "mingle start"');
-  }
-  const runtime = JSON.parse(readFileSync(paths.runtime, "utf8")) as { url: string; adminToken: string };
-  return <T>(method: string, path: string, body?: unknown) =>
-    request<T>(runtime.url, runtime.adminToken, method, path, body);
-}
 
 /** How often a group that hears everything reaches the agent (docs/spec.md 4.2). */
 interface Hearing {
@@ -219,34 +130,8 @@ function contactInfo(found: ContactInfo): string {
   return out.join("\n");
 }
 
-async function readStdin(): Promise<string> {
-  if (process.stdin.isTTY) return "";
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-function need(value: string | undefined, code: string, next: string): string {
-  if (!value) throw new CliError(code, next);
-  return value;
-}
-
-// ------------------------------------------------------------------ output
-
-let jsonMode = false;
-
-function print(data: unknown, text: () => string): void {
-  console.log(jsonMode ? JSON.stringify(data, null, 2) : text());
-}
-
 function kilobytes(bytes: number): string {
   return `${Math.max(0.1, Math.round(bytes / 102.4) / 10)} KB`;
-}
-
-function time(ms: number | null): string {
-  if (ms === null) return "-";
-  const d = new Date(ms);
-  return d.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
 }
 
 interface SendReport {
@@ -285,7 +170,101 @@ function sendText(report: SendReport): string {
   return lines.join("\n");
 }
 
+/** A reminder as `GET /v1/agent/reminders` has it. */
+interface ReminderView {
+  id: string;
+  body: string;
+  rule: string;
+  nextFireAt: number;
+  chatId: string | null;
+  sourceMessageId: string | null;
+  check: {
+    command: string;
+    once: boolean;
+    match?: string | null;
+    failures: number;
+    error: string | null;
+    until: number | null;
+  } | null;
+  isolated?: boolean;
+  urgent?: boolean;
+}
+
+/** What `reminder set` / `edit` send for `--match`, `--isolated` and `--urgent`, and their `--no-` forms. */
+function reminderOptions(flags: Flags): { match?: string | null; isolated?: boolean; urgent?: boolean } {
+  const pair = (on: boolean | undefined, off: boolean | undefined, name: string) => {
+    if (on && off) throw new CliError("flags_conflict", `give --${name} or --no-${name}, not both`);
+    return on ? true : off ? false : undefined;
+  };
+  if (flags.match !== undefined && flags["no-match"])
+    throw new CliError("flags_conflict", "give --match or --no-match, not both");
+  const isolated = pair(flags.isolated, flags["no-isolated"], "isolated");
+  const urgent = pair(flags.urgent, flags["no-urgent"], "urgent");
+  return {
+    ...(flags.match !== undefined ? { match: flags.match } : flags["no-match"] ? { match: null } : {}),
+    ...(isolated !== undefined ? { isolated } : {}),
+    ...(urgent !== undefined ? { urgent } : {}),
+  };
+}
+
+/** What a new check's first run said, for `reminder set` / `edit`. */
+function firstRun(output: string | null | undefined, match: string | null | undefined, matched?: boolean): string {
+  if (!match) return `it fires when the output changes from:\n${output || "(empty)"}`;
+  return [
+    `it fires when the output changes into one matching /${match}/; now:\n${output || "(empty)"}`,
+    ...(matched ? [`current output already matches /${match}/: act on it now if it is what you were waiting for`] : []),
+  ].join("\n");
+}
+
+/** ` (isolated, urgent)` after a reminder's id when set so; empty otherwise. */
+function reminderMarks(r: { isolated?: boolean; urgent?: boolean }): string {
+  const marks = [r.isolated ? "isolated" : "", r.urgent ? "urgent" : ""].filter(Boolean);
+  return marks.length ? ` (${marks.join(", ")})` : "";
+}
+
+/** Characters of a reminder's text and command in the one-line list. */
+const REMINDER_LINE_CHARS = 80;
+
+function oneLine(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const chars = [...flat];
+  return chars.length > REMINDER_LINE_CHARS ? `${chars.slice(0, REMINDER_LINE_CHARS - 1).join("")}…` : flat;
+}
+
+/** A reminder in the list: its text on one line, and its check on the next, unless `full` (`reminder show`). */
+export function reminderText(r: ReminderView, full: boolean): string {
+  // Set for a message: that says where. Otherwise the chat, if it has one.
+  const where = r.sourceMessageId ? `  (from ${r.sourceMessageId})` : r.chatId ? `  (in ${r.chatId})` : "";
+  const shorten = full ? (text: string) => text : oneLine;
+  const check = (c: NonNullable<ReminderView["check"]>) =>
+    `    check${c.once ? " (once)" : ""} ${c.until === null ? "forever" : `until ${time(c.until)}`}: ${shorten(c.command)}${c.match ? `\n    match: /${shorten(c.match)}/` : ""}${c.failures ? `\n    failing ${c.failures}x: ${shorten(c.error ?? "")}` : ""}`;
+  const marks = [r.isolated ? "isolated" : "", r.urgent ? "urgent" : ""].filter(Boolean).join(", ");
+  return [
+    `${r.id}  ${time(r.nextFireAt)}  ${r.rule}  ${shorten(r.body)}${where}${marks ? `  [${marks}]` : ""}`,
+    ...(r.check ? [check(r.check)] : []),
+  ].join("\n");
+}
+
 // ---------------------------------------------------------------- commands
+
+async function enforceOutboundQuality(
+  call: () => ReturnType<typeof agentClient>,
+  kind: "send" | "reply",
+  opts: { text: string; to?: string | undefined; messageId?: string | undefined; forceLong?: boolean },
+): Promise<void> {
+  if (opts.forceLong || !opts.text.trim() || outboundMode() === "off") return;
+  const resolved = await resolveTargetForQuality(call(), kind, opts);
+  const verdict = checkMingleOutboundQuality({
+    text: opts.text,
+    target: resolved.target,
+    targetName: resolved.targetName,
+    isDm: resolved.isDm,
+    forceLong: Boolean(opts.forceLong),
+  });
+  if (!verdict.allowed && verdict.blockMessage) {
+    throw new CliError("outbound_quality_blocked", verdict.blockMessage);
+  }
+}
 
 async function agentCommand(group: string, action: string | undefined, args: string[], flags: Flags): Promise<boolean> {
   const call = () => agentClient();
@@ -294,6 +273,7 @@ async function agentCommand(group: string, action: string | undefined, args: str
     case "message reply": {
       const id = need(args[0], "message_id_required", "usage: mingle message reply <message-id> <<'MSG' ... MSG");
       const text = await readStdin();
+      await enforceOutboundQuality(call, "reply", { text, messageId: id, forceLong: Boolean(flags["force-long"]) });
       const report = await call()<SendReport>("POST", "/v1/agent/messages/reply", { messageId: id, text, files });
       print(report, () => sendText(report));
       return true;
@@ -301,8 +281,17 @@ async function agentCommand(group: string, action: string | undefined, args: str
     case "message send": {
       // A line may leave --to out: it sends about its task, where that is (docs/spec.md 4.13).
       const to = flags.to;
+      const replyPlatformId = flags["reply-platform-id"]?.trim() || undefined;
+      const refSender = flags["ref-sender"]?.trim() || undefined;
       const text = await readStdin();
-      const report = await call()<SendReport>("POST", "/v1/agent/messages/send", { to, text, files });
+      await enforceOutboundQuality(call, "send", { text, to, forceLong: Boolean(flags["force-long"]) });
+      const report = await call()<SendReport>("POST", "/v1/agent/messages/send", {
+        to,
+        text,
+        files,
+        ...(replyPlatformId ? { replyPlatformId } : {}),
+        ...(refSender ? { refSender } : {}),
+      });
       print(report, () => sendText(report));
       return true;
     }
@@ -372,8 +361,10 @@ async function agentCommand(group: string, action: string | undefined, args: str
         platform: string;
         kind: string;
         name: string | null;
+        note?: string | null;
         members: { id: string; name: string; profile: string | null; bot: boolean }[] | null;
         hearing: Hearing | null;
+        settings?: ChatSettings | null;
       }>("GET", `/v1/agent/chats/${chat}`);
       print(info, () =>
         [
@@ -385,6 +376,8 @@ async function agentCommand(group: string, action: string | undefined, args: str
                 `also called here: ${info.hearing.aliases?.length ? info.hearing.aliases.join(", ") : "none"}`,
               ]
             : []),
+          // What the owner set here; the aliases are already said above when it hears everything.
+          ...settingsText(info.settings ?? null).filter((l) => !(info.hearing && /^(tier|also called):/.test(l))),
           info.members
             ? [
                 "members:",
@@ -393,6 +386,7 @@ async function agentCommand(group: string, action: string | undefined, args: str
                 ),
               ].join("\n")
             : "members: not available on this chat app",
+          info.note ? `your note:\n${info.note}` : "your note: none (mingle chat note)",
         ].join("\n"),
       );
       return true;
@@ -513,9 +507,10 @@ async function agentCommand(group: string, action: string | undefined, args: str
     }
     case "task run": {
       const usage =
-        'usage: mingle task run "title" --from <message-id> [--harness <id>] [--model <m>], the brief on standard input';
+        'usage: mingle task run "title" --from <message-id> | --chat <chat-id> [--harness <id>] [--model <m>], the brief on standard input';
       const title = need(args.join(" "), "title_required", usage);
-      const from = need(flags.from, "from_required", usage);
+      if (flags.from && flags.chat) throw new CliError("flags_conflict", `pass --from or --chat, not both; ${usage}`);
+      const from = flags.chat ? undefined : need(flags.from, "from_required", usage);
       const brief = need((await readStdin()).trim(), "brief_required", usage);
       const harness = flags.harness?.trim() || undefined;
       const model = flags.model?.trim() || undefined;
@@ -527,7 +522,7 @@ async function agentCommand(group: string, action: string | undefined, args: str
         thread?: string;
       }>("POST", "/v1/agent/tasks/run", {
         title,
-        from,
+        ...(from ? { from } : { chat: flags.chat }),
         brief,
         ...(harness ? { harness } : {}),
         ...(model ? { model } : {}),
@@ -543,7 +538,9 @@ async function agentCommand(group: string, action: string | undefined, args: str
       print(task, () =>
         task.lineState === "queued"
           ? `started ${task.id}${tag}: ${task.title} (waiting for a free line; it starts by itself)${where}`
-          : `started ${task.id}${tag}: ${task.title}; it answers under ${from} itself${where}`,
+          : from
+            ? `started ${task.id}${tag}: ${task.title}; it answers under ${from} itself${where}`
+            : `started ${task.id}${tag}: ${task.title}; it reports in ${flags.chat} itself`,
       );
       return true;
     }
@@ -578,6 +575,16 @@ async function agentCommand(group: string, action: string | undefined, args: str
       print(task, () => `${task.id}: ${task.progress ?? ""}`);
       return true;
     }
+    case "task wait": {
+      const text = need(
+        args.join(" ").trim(),
+        "text_required",
+        'usage: mingle task wait "Waiting for Sam to approve the permissions"',
+      );
+      const task = await call()<{ id: string; waitingFor: string | null }>("POST", "/v1/agent/tasks/wait", { text });
+      print(task, () => `${task.id} waits for: ${task.waitingFor ?? ""}. End your turn; their answer wakes you.`);
+      return true;
+    }
     case "task update": {
       const id = need(args[0], "task_id_required", "usage: mingle task update <task-id> --status done");
       const status = need(flags.status, "status_required", "pass --status todo|in_progress|done|closed");
@@ -589,15 +596,19 @@ async function agentCommand(group: string, action: string | undefined, args: str
       const text = need(
         args.join(" "),
         "text_required",
-        'usage: mingle reminder set "text" --in 6h | --at <time> | --every daily@09:00 [--check <command> [--once] [--for 7d|forever]]',
+        'usage: mingle reminder set "text" --in 6h | --at <time> | --every daily@09:00 [--check <command> [--once] [--for 7d|forever] [--match <regex>]] [--isolated] [--urgent]',
       );
       const reminder = await call()<{
         id: string;
         nextFireAt: number;
-        check: { until: number | null } | null;
+        check: { until: number | null; match?: string | null } | null;
+        isolated?: boolean;
+        urgent?: boolean;
         /** The first run's output, sent back this once; only its hash is kept. */
         checkOutput?: string | null;
+        checkMatched?: boolean;
       }>("POST", "/v1/agent/reminders", {
+        ...reminderOptions(flags),
         text,
         in: flags.in,
         at: flags.at,
@@ -608,41 +619,64 @@ async function agentCommand(group: string, action: string | undefined, args: str
         once: flags.once,
         for: flags.for,
       });
+      const marks = reminderMarks(reminder);
       print(reminder, () =>
         reminder.check
-          ? `set ${reminder.id}, next check at ${time(reminder.nextFireAt)}, checking ${reminder.check.until === null ? "forever" : `until ${time(reminder.check.until)}`}; it fires when the output changes from:\n${reminder.checkOutput || "(empty)"}`
-          : `set ${reminder.id}, next at ${time(reminder.nextFireAt)}`,
+          ? `set ${reminder.id}${marks}, next check at ${time(reminder.nextFireAt)}, checking ${reminder.check.until === null ? "forever" : `until ${time(reminder.check.until)}`}; ${firstRun(reminder.checkOutput, reminder.check.match, reminder.checkMatched)}`
+          : `set ${reminder.id}${marks}, next at ${time(reminder.nextFireAt)}`,
       );
       return true;
     }
+    case "reminder edit": {
+      const usage =
+        'usage: mingle reminder edit <reminder-id> ["text" | --text-stdin] [--in 6h | --at <time> | --every daily@09:00] [--chat <chat-id> | --from <message-id>] [--check <command>] [--once] [--for 7d|forever] [--match <regex> | --no-match] [--isolated | --no-isolated] [--urgent | --no-urgent]';
+      const id = need(args[0], "reminder_id_required", usage);
+      const given = args.slice(1).join(" ").trim();
+      if (given && flags["text-stdin"])
+        throw new CliError("flags_conflict", `give the text or --text-stdin, not both; ${usage}`);
+      const text = flags["text-stdin"] ? need((await readStdin()).trim(), "text_required", usage) : given || undefined;
+      const changes = {
+        text,
+        in: flags.in,
+        at: flags.at,
+        every: flags.every,
+        chat: flags.chat,
+        from: flags.from,
+        check: flags.check,
+        once: flags.once,
+        for: flags.for,
+        ...reminderOptions(flags),
+      };
+      if (Object.values(changes).every((v) => v === undefined)) throw new CliError("nothing_to_change", usage);
+      const reminder = await call()<ReminderView & { checkOutput?: string | null; checkMatched?: boolean }>(
+        "PATCH",
+        `/v1/agent/reminders/${id}`,
+        changes,
+      );
+      print(reminder, () =>
+        [
+          `changed ${reminder.id}${reminderMarks(reminder)}, next ${reminder.check ? "check " : ""}at ${time(reminder.nextFireAt)}`,
+          ...(reminder.checkOutput !== undefined
+            ? [firstRun(reminder.checkOutput, reminder.check?.match, reminder.checkMatched)]
+            : reminder.check?.match
+              ? [`it fires when the output changes into one matching /${reminder.check.match}/`]
+              : []),
+        ].join("\n"),
+      );
+      return true;
+    }
+    case "reminder show": {
+      const id = need(args[0], "reminder_id_required", "usage: mingle reminder show <reminder-id>");
+      const found = (await call()<ReminderView[]>("GET", "/v1/agent/reminders")).find((r) => r.id === id);
+      if (!found) throw new CliError("not_found", `no reminder ${id}; "mingle reminder list" lists them`);
+      print(found, () => reminderText(found, true));
+      return true;
+    }
     case "reminder list": {
-      const reminders = await call()<
-        {
-          id: string;
-          body: string;
-          rule: string;
-          nextFireAt: number;
-          sourceMessageId: string | null;
-          check: {
-            command: string;
-            once: boolean;
-            failures: number;
-            error: string | null;
-            until: number | null;
-          } | null;
-        }[]
-      >("GET", "/v1/agent/reminders");
-      const checkLine = (c: NonNullable<(typeof reminders)[number]["check"]>) =>
-        `\n    check${c.once ? " (once)" : ""} ${c.until === null ? "forever" : `until ${time(c.until)}`}: ${c.command}${c.failures ? `\n    failing ${c.failures}x: ${c.error}` : ""}`;
+      const reminders = await call()<ReminderView[]>("GET", "/v1/agent/reminders");
+      // One line each unless --full: a long prompt or command would bury the rest.
       print(reminders, () =>
-        reminders.length
-          ? reminders
-              .map(
-                (r) =>
-                  `${r.id}  ${time(r.nextFireAt)}  ${r.rule}  ${r.body}${r.sourceMessageId ? `  (from ${r.sourceMessageId})` : ""}${r.check ? checkLine(r.check) : ""}`,
-              )
-              .join("\n")
-          : "no reminders",
+        reminders.length ? reminders.map((r) => reminderText(r, Boolean(flags.full))).join("\n") : "no reminders",
       );
       return true;
     }
@@ -672,17 +706,31 @@ async function agentCommand(group: string, action: string | undefined, args: str
         name: string;
         harness: string;
         home: string;
+        quietHours?: string | null;
         connections: { platform: string; bot: string; state: string }[];
         line?: string;
-        doing: { id: string; title: string; status: string; line: string | null; from: string | null }[];
-      }>("GET", "/v1/agent/whoami");
+        doing: {
+          id: string;
+          title: string;
+          status: string;
+          line: string | null;
+          waitingFor?: string | null;
+          from: string | null;
+          chat?: string | null;
+        }[];
+      }>("GET", `/v1/agent/whoami${flags.all ? "?all=1" : ""}`);
+      // Resting unfinished: waiting for the answer it asked for, or stopped short (docs/spec.md 4.13).
+      const rest = (t: (typeof me.doing)[number]) =>
+        t.status !== "in_progress" ? t.status : t.waitingFor ? `waiting (${t.waitingFor})` : "paused";
       const doing = me.doing.map(
-        (t) => `  ${t.id}  ${t.line === "idle" ? t.status : t.line}  ${t.title}  (from ${t.from})`,
+        (t) =>
+          `  ${t.id}  ${t.line === "idle" ? rest(t) : t.line}  ${t.title}  (${t.from ? `from ${t.from}` : `for ${t.chat ?? "-"}`})`,
       );
       print(me, () =>
         [
           `${me.name} (${me.harness})`,
           `home: ${me.home}`,
+          ...(me.quietHours ? [`quiet hours: ${me.quietHours} (reminders that are not urgent wait until then)`] : []),
           ...me.connections.map((c) => `${c.platform}: ${c.bot} ${c.state}`),
           ...(me.line
             ? ["", `this session works on ${me.line}`, ...doing]
@@ -703,30 +751,6 @@ async function agentCommand(group: string, action: string | undefined, args: str
 
 async function adminCommand(group: string, action: string | undefined, args: string[], flags: Flags): Promise<boolean> {
   // These two take a value, not a subcommand, as their first argument.
-  if (group === "connect") {
-    // mingle connect <agent> telegram   (bot token on standard input)
-    const agent = need(action, "agent_required", "usage: echo $BOT_TOKEN | mingle connect <agent> telegram");
-    const platform = args[0] ?? "telegram";
-    if (platform !== "telegram") {
-      throw new CliError("platform_unsupported", "only telegram can be connected from the command line for now");
-    }
-    const token = need(
-      (await readStdin()).trim(),
-      "token_required",
-      "pass the bot token from @BotFather on standard input",
-    );
-    const connection = await adminClient()<{ id: string; bot: string; state: string }>(
-      "POST",
-      `/v1/admin/agents/${agent}/connections`,
-      { platform, credentials: { token } },
-    );
-    print(
-      connection,
-      () =>
-        `connected ${connection.bot} (${connection.id}). Send it a direct message from your own account to become its owner.`,
-    );
-    return true;
-  }
   if (group === "handoff") {
     // mingle handoff prompt <agent>   |   mingle handoff <agent>   (the handoff on standard input)
     if (action === "prompt" && args[0]) {
@@ -775,16 +799,6 @@ async function adminCommand(group: string, action: string | undefined, args: str
       );
       return true;
     }
-    case "harnesses": {
-      const list = await adminClient()<{ id: string; name: string; version?: string }[]>("GET", "/v1/admin/harnesses");
-      print(
-        list,
-        () =>
-          list.map((h) => `${h.id}  ${h.name}  ${h.version ?? ""}`).join("\n") ||
-          "no supported harness found on this computer",
-      );
-      return true;
-    }
     case "agent create": {
       const name = need(
         flags.name,
@@ -801,6 +815,7 @@ async function adminCommand(group: string, action: string | undefined, args: str
         name,
         harness,
         model: flags.model,
+        effort: flags.effort,
         role,
       });
       print(agent, () => `created ${agent.name} (${agent.slug}), home ${agent.home}`);
@@ -809,13 +824,6 @@ async function adminCommand(group: string, action: string | undefined, args: str
     case "agent list": {
       const status = await adminClient()<{ agents: AgentView[] }>("GET", "/v1/admin/status");
       print(status.agents, () => status.agents.map(agentLine).join("\n") || "no agents");
-      return true;
-    }
-    case "agent role": {
-      const id = need(args[0], "agent_required", "usage: mingle agent role <agent> <<'ROLE' ... ROLE");
-      const role = flags["role-file"] ? readFileSync(flags["role-file"], "utf8") : await readStdin();
-      await adminClient()("PUT", `/v1/admin/agents/${id}/role`, { role });
-      print({ ok: true }, () => "role updated; it applies from the next message");
       return true;
     }
     case "agent stop": {
@@ -931,8 +939,53 @@ async function adminCommand(group: string, action: string | undefined, args: str
       }
       throw new CliError("usage", "mingle proxy [system | off | set <url> [--bypass <list>]]");
     }
+    case "telemetry":
+    case "telemetry status":
+    case "telemetry on":
+    case "telemetry off": {
+      const path = "/v1/admin/telemetry";
+      const view =
+        action === "on" || action === "off"
+          ? await ownerClient()<TelemetryView>("PUT", path, { enabled: action === "on" })
+          : await ownerClient()<TelemetryView>("GET", path);
+      print(view, () => telemetryText(view));
+      return true;
+    }
   }
   return false;
+}
+
+/** `GET /v1/admin/telemetry` (docs/spec.md 9.6). */
+interface TelemetryView {
+  active: boolean;
+  enabled: boolean;
+  blockedBy: "test" | "do_not_track" | "mingle_telemetry" | null;
+  url: string;
+  payload: Record<string, unknown>;
+  lastDay: string | null;
+}
+
+function telemetryText(view: TelemetryView): string {
+  const why = {
+    test: "off: running under a test or CI environment",
+    do_not_track: "off: DO_NOT_TRACK is set",
+    mingle_telemetry: "off: MINGLE_TELEMETRY is set to off",
+  };
+  const state = view.blockedBy ? why[view.blockedBy] : view.enabled ? "on" : "off";
+  return [
+    `anonymous usage ping: ${state}`,
+    "at most once a day; no names, paths, chats, keys or IP address; the id changes every month",
+    `last sent: ${view.lastDay ?? "never"} (UTC)`,
+    "",
+    `${view.active ? "sends" : "would send"} to ${view.url}:`,
+    JSON.stringify(view.payload, null, 2),
+    "",
+    view.blockedBy === "do_not_track" || view.blockedBy === "mingle_telemetry"
+      ? "the environment variable decides; unset it to let this switch decide"
+      : view.enabled
+        ? 'turn it off with "mingle telemetry off"'
+        : 'turn it on with "mingle telemetry on"',
+  ].join("\n");
 }
 
 interface AgentView {
@@ -940,6 +993,7 @@ interface AgentView {
   slug: string;
   name: string;
   harness: string;
+  model: string | null;
   status: string;
   statusDetail: string | null;
   doing: number;
@@ -1057,6 +1111,8 @@ async function start(flags: Flags): Promise<void> {
     cliEntry: fileURLToPath(import.meta.url),
     proxy,
     shellProxyEnv,
+    // Only the desktop app passes --stop-on-stdin-close; a terminal `mingle start` is the CLI.
+    telemetry: { mode: flags["stop-on-stdin-close"] ? "desktop" : "cli" },
     ...(process.env.MINGLE_COLD_START ? { coldStart: process.env.MINGLE_COLD_START } : {}),
     log,
   });
@@ -1138,62 +1194,27 @@ function openUrl(url: string): void {
   execFile(opener, [url], () => {});
 }
 
-// -------------------------------------------------------------------- help
-
-const HELP = `mingle ${VERSION}
-
-For the owner:
-  mingle start [--port 7419] [--no-open]   run Mingle in this terminal and open the console
-  mingle open                              open the console of the running Mingle
-  mingle proxy [system|off|set <url>]      show or change outbound network proxy settings
-  mingle status                            agents and their connections
-  mingle harnesses                         harnesses installed on this computer
-  mingle agent create --name <n> --harness <id> [--model <m>] [--role <text> | --role-file <path>]
-  mingle agent role <agent>                replace ROLE.md from standard input
-  mingle agent stop <agent>                stop what it is doing now
-  mingle agent pause <agent>               stop it and take no messages until resumed
-  mingle agent resume <agent>              take messages again
-  mingle agent reset <agent>               start it over in a new session; memory and files stay
-  mingle agent diagnostics <agent> [--prompt]
-                                           versions, brain, session and status; --prompt wraps them in a
-                                           prompt for a local agent to find the cause and file a GitHub issue
-  mingle log [--agent <agent>] [--lines 200]
-                                           the end of Mingle's log, optionally only what mentions an agent
-  mingle agent delete <agent> [--remove-home]
-  mingle handoff <agent>                   hand it what another conversation knows, on standard input
-  mingle handoff prompt <agent>            the prompt to give that conversation
-  mingle connect <agent> telegram          bot token on standard input
-  mingle disconnect <connection-id>
-
-For agents (inside a session):
-  mingle message reply <msg> | send --to <chat|contact> | read <chat> | search <words>
-  mingle chat list | info <chat> | hear <chat> --every 1h | --mute | --default
-  mingle chat alias <chat> add|remove <name>
-  mingle contact list [name] | info <user> | name <user> "name" | link <user> <user> | unlink <user> | note <user>
-  mingle file get <file>
-  mingle task create | run | tell | status | done | list | update
-  mingle reminder set | list | snooze | cancel
-  mingle whoami | manual
-
-Add --json for machine-readable output.`;
-
 // -------------------------------------------------------------------- main
 
 async function main(): Promise<void> {
   const { values: flags, positionals } = parse(process.argv.slice(2));
-  jsonMode = Boolean(flags.json);
+  setJsonMode(Boolean(flags.json));
   if (flags.version) {
     console.log(VERSION);
     return;
   }
   const [group, action, ...rest] = positionals;
   if (!group || flags.help) {
-    console.log(HELP);
+    console.log((group && groupHelp(group)) || HELP);
     return;
   }
+  if (await manageCommand(group, action, rest, flags)) return;
   if (await agentCommand(group, action, rest, flags)) return;
   if (await adminCommand(group, action, rest, flags)) return;
-  throw new CliError("unknown_command", `"${positionals.join(" ")}" is not a mingle command; run "mingle --help"`);
+  throw new CliError(
+    "unknown_command",
+    `"${positionals.join(" ")}" is not a mingle command; run "mingle ${groupHelp(group) ? `${group} ` : ""}--help"`,
+  );
 }
 
 main().catch((error: unknown) => {

@@ -90,11 +90,15 @@ describe("formatMessage", () => {
         name: "Weekend hikes",
         parentId: null,
         access: null,
+        groupProgress: true,
+        standIn: { on: false, waitMs: 15_000, mode: "ask" as const },
         listen: false,
+        botTurnLimit: 5,
         hearPace: { kind: "auto" as const },
         hearTier: null,
         aliases: [],
         peerId: null,
+        note: null,
       },
       "feishu",
       { ownerId: "u1" },
@@ -130,11 +134,15 @@ describe("message header contacts", () => {
     name: null,
     parentId: null,
     access: null,
+    groupProgress: true,
+    standIn: { on: false, waitMs: 15_000, mode: "ask" as const },
     listen: false,
+    botTurnLimit: 5,
     hearPace: { kind: "auto" as const },
     hearTier: null,
     aliases: [],
     peerId: null,
+    note: null,
   };
   const contact = {
     id: "u7k2",
@@ -190,6 +198,8 @@ describe("formatReminder", () => {
     lastFiredAt: null,
     createdAt: 0,
     check: null,
+    isolated: false,
+    urgent: false,
   };
 
   it("quotes the source message line by line under the reminder", () => {

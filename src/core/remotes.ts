@@ -203,6 +203,30 @@ export class Remotes {
     this.save();
     return host;
   }
+  /** Forget a host and its agents here. The Mingle running there is left alone. */
+  remove(id: string): void {
+    this.host(id);
+    this.controls.get(id)?.close();
+    this.controls.delete(id);
+    this.reachable.delete(id);
+    this.versions.delete(id);
+    this.revisions.set(id, (this.revisions.get(id) ?? 0) + 1);
+    this.registry.hosts = this.registry.hosts.filter((host) => host.id !== id);
+    delete this.registry.agents[id];
+    this.save();
+  }
+  /** Open a fresh control connection now, rather than on the next request, and say whether it answered. */
+  async reconnect(id: string): Promise<RemoteHost & { reachable: boolean | null; version: string | null }> {
+    const host = this.host(id);
+    this.controls.get(id)?.close();
+    this.controls.delete(id);
+    this.reachable.delete(id);
+    await this.poll(host);
+    return this.list().find((item) => item.id === id) as RemoteHost & {
+      reachable: boolean | null;
+      version: string | null;
+    };
+  }
   async request(id: string, request: RemoteRequest, timeoutMs = 30_000): Promise<RemoteResponse> {
     const host = this.host(id);
     if (this.closed) throw new MingleError("ssh_unavailable", "Mingle is stopping.", 503);

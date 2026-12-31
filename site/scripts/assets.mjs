@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { platformMark } from "../../web/src/marks.ts";
 import { copy } from "./copy.mjs";
 import { integrationOrder, integrations } from "./integrations.mjs";
 import { comparePage, harnessPageOrder, harnessPages, securityPage } from "./topics.mjs";
@@ -20,20 +21,12 @@ const OG_DIR = join(IMG_DIR, "og");
 mkdirSync(OG_DIR, { recursive: true });
 
 const faviconSvg = readFileSync(join(SITE, "favicon.svg"), "utf8");
-const platformsSource = readFileSync(join(ROOT, "web/src/platforms.tsx"), "utf8");
-const marksSource = platformsSource
-  .slice(platformsSource.indexOf("const marks"), platformsSource.indexOf("export function PlatformIcon"))
-  .replace(/^const marks:[^=]+=/, "return");
-const marks = new Function(marksSource)();
 
 const esc = (s) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+// The console's own marks (web/src/marks.ts); each card is its own page, so ids cannot collide.
 function platformIcon(id, size = 56) {
-  const mark = marks[id];
-  const inner = mark.path
-    ? `<svg viewBox="0 0 24 24" width="58%" height="58%" fill="#fff"><path d="${mark.path}"/></svg>`
-    : `<svg viewBox="${mark.svg.viewBox}" width="62%" height="62%">${mark.svg.body}</svg>`;
-  return `<span style="display:inline-grid;place-items:center;width:${size}px;height:${size}px;border-radius:${Math.round(size * 0.26)}px;background:${mark.color};color:#fff;flex:none;">${inner}</span>`;
+  return `<span style="display:inline-flex;width:${size}px;height:${size}px;flex:none;">${platformMark(id, "").replace("<svg ", '<svg style="width:100%;height:100%;display:block;" ')}</span>`;
 }
 
 function harnessBadge(iconId, size = 54) {

@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import type { Harness, HarnessSession, TurnEnd } from "../harness/harness.ts";
+import {
+  type Failure,
+  failureOf,
+  type Harness,
+  type HarnessSession,
+  isTransientErrorReason,
+  type TurnEnd,
+} from "../harness/harness.ts";
 import type { Agent, Store, Task } from "../store/store.ts";
-import { fullReason } from "./cold.ts";
+import { actionDetail, fullReason } from "./cold.ts";
+import { type ToolSubject, toolSubject } from "./live.ts";
 
 /**
  * Several things at once (docs/spec.md 4.13). An agent's main session talks with people; work that
@@ -13,8 +21,13 @@ import { fullReason } from "./cold.ts";
  * follow-up resumes the same conversation, or starts a new one with the brief when it cannot.
  */
 
-/** Lines of one agent working at the same time; more wait their turn. */
-export const MAX_LINES = 50;
+/**
+ * Lines of one agent working at the same time unless the owner (or the agent) set another number;
+ * more wait their turn. A busy assistant runs a dozen or two long jobs at once.
+ */
+export const MAX_LINES = 32;
+/** The range `max_lines` may be set to. */
+export const MAX_LINES_RANGE = { min: 1, max: 128 } as const;
 
 export interface LineDeps {
   readonly store: Store;
@@ -47,8 +60,18 @@ export interface LineDeps {
    */
   readonly thread?: (task: Task) => string;
   readonly paused: (agentId: string) => boolean;
-  /** Progress inside a line's turn, for live replies opened on its follow-up messages. */
-  readonly onActivity?: (taskId: string, kind: "thinking" | "tool", detail?: string) => void;
+  /**
+   * A step the line finished (a tool call), already in one line and with secrets taken out: kept
+   * with the task for the console (docs/spec.md 4.13 "任务详情"). Default: the store.
+   */
+  readonly onAction?: (taskId: string, action: { at: number; tool: string; detail: string }) => void;
+  /**
+   * Progress inside a line's turn, for live replies opened for its work: a tool call's name and what
+   * it works on, with the line's secrets already taken out.
+   */
+  readonly onActivity?: (taskId: string, kind: "thinking" | "tool", detail?: string, subject?: ToolSubject) => void;
+  /** A tool call got its input late (`input`) or finished (`end`), for live replies. */
+  readonly onStep?: (taskId: string, phase: "input" | "end", tool: string, subject?: ToolSubject) => void;
   /** A line finished, failed, or was stopped: settle any live replies still open for it. */
   readonly onSettled?: (taskId: string, outcome: "unanswered" | "failed" | "stopped") => void;
   readonly log?: (line: string) => void;
@@ -59,6 +82,8 @@ export interface LineDeps {
   readonly settleMs?: number;
   /** Maximum lines running at once for one agent. Default `MAX_LINES`. */
   readonly maxLines?: number;
+  /** Backoff schedule (ms) for auto-retrying transient proxy/location/network failures on a line. */
+  readonly transientRetryMs?: readonly number[];
 }
 
 /**
@@ -68,6 +93,35 @@ export interface LineDeps {
  * if none begins within this long, the line closes as after any turn.
  */
 export const SETTLE_MS = 15_000;
+
+/** Progressive backoff schedule for transient line failures: 5 retries across ~18.5m (15s -> 45s -> 2m -> 5m -> 10m). */
+export const LINE_TRANSIENT_RETRY_MS: readonly number[] = [15_000, 45_000, 120_000, 300_000, 600_000];
+/** Rolling window (45m) for counting transient line retries so long-running lines recover their budget over time. */
+export const LINE_RETRY_WINDOW_MS = 45 * 60_000;
+const LINE_NON_RETRYABLE: ReadonlySet<Failure> = new Set([
+  "auth",
+  "billing",
+  "quota",
+  "invalid_request",
+  "input_too_large",
+  "not_installed",
+  "model_refused",
+]);
+
+/**
+ * How many times a line that ends its turn with its task still open, without `task done` or `task
+ * wait`, is told to carry on before it rests (docs/spec.md 4.13 "等回复与已暂停"). Models used to the
+ * main session's "say On it, then end your turn" do that here too, and nothing would wake the line
+ * again. Once per input it was handed; a second time only when the turn after the first nudge did
+ * real work (a tool call) and still stopped short. Never more, so a line that will not finish does
+ * not spend its owner's quota in a loop: it rests as paused, and the console offers to continue it.
+ */
+export const LINE_NUDGES = 2;
+
+/** What a line that stopped short is told (docs/spec.md 4.13). */
+export function lineNudge(taskId: string): string {
+  return `[mingle] Your turn ended, but task ${taskId} is still in progress and you did not run "task done" or "task wait". Saying "On it" and ending your turn stops this session: nobody wakes you again. Carry on with the work now, until you finish with "$MINGLE_CLI" task done ${taskId}. If you really cannot go on until someone answers a question you already asked in the chat, run "$MINGLE_CLI" task wait "<who you are waiting for, and for what>" and end your turn.`;
+}
 
 interface Line {
   readonly taskId: string;
@@ -93,8 +147,14 @@ interface Line {
   generation: number;
   /** A turn of its session is under way, prompted or begun by the harness itself. */
   turning: boolean;
+  /** What the turn under way is doing right now, for the console; unset between turns. */
+  live?: LiveStep | undefined;
   /** Checks on background work after a turn ended with some still running. */
   watch?: ReturnType<typeof setInterval> | undefined;
+  /** Backoff timer waiting to automatically resume this line after a transient failure. */
+  retryTimer?: ReturnType<typeof setTimeout> | undefined;
+  /** Timestamps (epoch ms) of recent transient retries within `LINE_RETRY_WINDOW_MS`. */
+  retryAtStamps: number[];
   /** Its harness reported a failed compaction, or a turn too large for the context: why. */
   noRoom?: string | undefined;
   /**
@@ -102,6 +162,27 @@ interface Line {
    * a fresh one that starts from the brief, instead of resuming a context with no room left.
    */
   full?: string | undefined;
+  /** Told to carry on since the last input it was handed (`LINE_NUDGES`). */
+  nudges: number;
+  /** The turn under way, or the one that just ended, finished a tool call. */
+  acted: boolean;
+}
+
+/** What a line's turn is doing this moment: thinking, or running a tool (named, not yet finished). */
+export interface LiveStep {
+  readonly kind: "thinking" | "tool";
+  readonly tool?: string;
+  readonly at: number;
+}
+
+/** Values shorter than this are not taken out of a step: too likely to be ordinary words. */
+const SECRET_MIN = 6;
+
+/** Take the values of the line's variables out of what a step says (docs/spec.md 4.9: never stored). */
+export function redact(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) if (secret.length >= SECRET_MIN) out = out.split(secret).join("••••");
+  return out;
 }
 
 export class Lines {
@@ -137,8 +218,12 @@ export class Lines {
     const task = this.deps.store.taskById(taskId);
     if (!task || task.lineState === "ended") return;
     const line = this.line(task);
+    this.clearRetry(line);
     if (line.active && line.session) {
       if (messageId) line.steered.set(messageId, input);
+      // Someone answered or added something: what it waited for may be settled, and it gets nudges again.
+      line.nudges = 0;
+      if (task.waitingFor) this.deps.store.updateLine(task.id, { waitingFor: null });
       const session = line.session;
       // Refused (the turn just ended, say): it waits for the line's next turn instead.
       const later = () => {
@@ -163,6 +248,17 @@ export class Lines {
     line.pending.push(input);
     if (task.lineState !== "running") this.deps.store.updateLine(task.id, { lineState: "queued" });
     this.schedule(task.agentId);
+  }
+
+  /** The agent's limit changed: start what waits, if there is room now. */
+  reschedule(agentId: string): void {
+    this.schedule(agentId);
+  }
+
+  /** What the line's turn is doing this moment, while one is under way. */
+  live(taskId: string): LiveStep | undefined {
+    const line = this.lines.get(taskId);
+    return line?.active ? line.live : undefined;
   }
 
   /** How many lines of this agent are working or waiting for a free line. */
@@ -211,8 +307,9 @@ export class Lines {
   async stopAll(agentId: string): Promise<boolean> {
     let stopped = false;
     for (const line of [...this.lines.values()].filter((l) => l.agentId === agentId)) {
-      if (!line.active) continue;
+      if (!line.active && !line.retryTimer) continue;
       stopped = true;
+      this.clearRetry(line);
       line.pending = [];
       line.pendingIds.clear();
       const gen = await this.letGo(line, true);
@@ -250,6 +347,9 @@ export class Lines {
         active: false,
         generation: 0,
         turning: false,
+        retryAtStamps: [],
+        nudges: 0,
+        acted: false,
       };
       this.lines.set(task.id, line);
     }
@@ -273,13 +373,13 @@ export class Lines {
   private schedule(agentId: string): void {
     if (this.stopping || this.deps.paused(agentId)) return;
     const working = () => [...this.lines.values()].filter((l) => l.agentId === agentId && l.active).length;
+    const most = this.deps.maxLines ?? this.deps.store.agent(agentId)?.maxLines ?? MAX_LINES;
     const waiting = this.deps.store
       .activeLines(agentId)
       .map((task) => ({ task, line: this.line(task) }))
-      .filter(({ line }) => !line.active);
-    const limit = this.deps.maxLines ?? MAX_LINES;
+      .filter(({ line }) => !line.active && !line.retryTimer);
     for (const { task, line } of waiting) {
-      if (working() >= limit) break;
+      if (working() >= most) break;
       // Queued since a restart with nothing in hand: it starts from its brief again.
       if (!line.pending.length) line.pending.push(this.brief(task));
       void this.run(line);
@@ -295,14 +395,16 @@ export class Lines {
       return;
     }
     line.active = true;
+    line.nudges = 0;
     const gen = ++line.generation;
-    store.updateLine(task.id, { lineState: "running", lineError: null });
+    store.updateLine(task.id, { lineState: "running", lineError: null, waitingFor: null });
     let session: HarnessSession;
     try {
       session = await this.open(line, agent, task, gen);
     } catch (error) {
       if (gen !== line.generation) return;
-      this.failed(line, task, (error as Error).message);
+      const why = (error as Error).message;
+      if (!this.tryTransientRetry(line, task, failureOf(error), why)) this.failed(line, task, why);
       return;
     }
     if (gen !== line.generation) {
@@ -328,7 +430,8 @@ export class Lines {
       reason: error.message,
     }));
     if (result.outcome === "rejected" && gen === line.generation) {
-      this.failed(line, task, result.reason ?? "the harness refused the input");
+      const why = result.reason ?? "the harness refused the input";
+      if (!this.tryTransientRetry(line, task, undefined, why)) this.failed(line, task, why);
     }
   }
 
@@ -336,29 +439,57 @@ export class Lines {
     const dir = this.deps.dir(agent, task);
     mkdirSync(dir, { recursive: true });
     const own = (await this.deps.agentEnv(agent.id)) ?? {};
+    const base = this.deps.baseEnv?.() ?? {};
+    const mine = this.deps.env(agent, task);
+    const env = { ...base, ...own, ...mine };
     const effectiveHarness = task.lineHarness ?? agent.harness;
     const effectiveModel =
       task.lineModel != null ? task.lineModel : effectiveHarness === agent.harness ? agent.model : null;
+    const effectiveEffort = effectiveHarness === agent.harness && effectiveModel === agent.model ? agent.effort : null;
     const options = {
       harness: effectiveHarness,
       model: effectiveModel,
+      effort: effectiveEffort,
       cwd: dir,
       appendSystemPrompt: this.deps.manual(agent, task),
-      env: { ...this.deps.baseEnv?.(), ...own, ...this.deps.env(agent, task) },
+      env,
     };
+    // The owner's variables, the proxy (it can carry a password) and the line's token; not Mingle's
+    // own address or the CLI's path, which steps name all the time. Longest first, so a value that
+    // contains another is taken out whole.
+    const secrets = [...Object.values(base), ...Object.values(own), mine.MINGLE_TOKEN ?? ""].sort(
+      (x, y) => y.length - x.length,
+    );
+    const subject = (input?: string) => (input ? toolSubject(input, (text) => redact(text, secrets)) : undefined);
     const events = {
       onTurnStarted: () => {
         if (gen !== line.generation) return;
         line.turning = true;
+        line.acted = false;
         this.unwatch(line);
       },
-      onActivity: (kind: "thinking" | "tool", detail?: string) => {
+      onActivity: (kind: "thinking" | "tool", detail?: string, input?: string) => {
         if (gen !== line.generation) return;
-        this.deps.onActivity?.(task.id, kind, detail);
+        line.live = { kind, ...(kind === "tool" && detail ? { tool: detail } : {}), at: Date.now() };
+        this.deps.onActivity?.(task.id, kind, detail, subject(input));
+      },
+      onToolInput: (tool: string, input: string) => {
+        if (gen !== line.generation) return;
+        this.deps.onStep?.(task.id, "input", tool, subject(input));
+      },
+      onAction: (tool: string, input?: string) => {
+        if (gen !== line.generation) return;
+        this.deps.onStep?.(task.id, "end", tool, subject(input));
+        line.live = undefined;
+        line.acted = true;
+        const action = { at: Date.now(), tool, detail: actionDetail(input, (text) => redact(text, secrets)) };
+        if (this.deps.onAction) this.deps.onAction(task.id, action);
+        else this.deps.store.addTaskAction(task.id, action);
       },
       onTurnEnded: (outcome: TurnEnd) => {
         if (gen !== line.generation) return;
         line.turning = false;
+        line.live = undefined;
         if (outcome.kind === "failed" && outcome.failure === "input_too_large") {
           line.noRoom ??= `input too large${outcome.reason ? `: ${outcome.reason}` : ""}`;
         }
@@ -416,7 +547,8 @@ export class Lines {
       return;
     }
     if (outcome.kind === "failed") {
-      this.failed(line, task, outcome.reason ?? outcome.failure ?? "the turn failed");
+      const why = outcome.reason ?? outcome.failure ?? "the turn failed";
+      if (!this.tryTransientRetry(line, task, outcome.failure, why)) this.failed(line, task, why);
       return;
     }
     // What came in during the turn and is still unanswered: it may never have been seen.
@@ -434,6 +566,8 @@ export class Lines {
       const input = line.pending.join("\n\n");
       line.pending = [];
       line.pendingIds.clear();
+      line.nudges = 0;
+      if (task.waitingFor) store.updateLine(task.id, { waitingFor: null });
       const gen = line.generation;
       const result = await line.session.deliver(input, randomUUID()).catch((error: Error) => ({
         outcome: "rejected" as const,
@@ -442,7 +576,8 @@ export class Lines {
       // Refused: the line would wait for a turn that never comes. It stops with an error, which the
       // main session hears about, and the next follow-up starts it again.
       if (result.outcome === "rejected" && gen === line.generation) {
-        this.failed(line, task, result.reason ?? "the harness refused the input");
+        const why = result.reason ?? "the harness refused the input";
+        if (!this.tryTransientRetry(line, task, undefined, why)) this.failed(line, task, why);
       }
       return;
     }
@@ -450,6 +585,27 @@ export class Lines {
     if (task.status === "in_progress" && (line.session?.background?.() ?? 0) > 0) {
       this.watch(line);
       return;
+    }
+    // Stopped short: its task is open, it did not say what it waits for, and nothing will wake it.
+    if (
+      outcome.kind === "completed" &&
+      !outcome.empty &&
+      task.status === "in_progress" &&
+      !task.waitingFor &&
+      line.session &&
+      !line.full &&
+      (line.nudges === 0 || (line.nudges < LINE_NUDGES && line.acted))
+    ) {
+      line.nudges += 1;
+      this.deps.log?.(`line ${task.id}: turn ended with the task open and no task wait; nudging (${line.nudges})`);
+      const gen = line.generation;
+      const result = await line.session.deliver(lineNudge(task.id), randomUUID()).catch((error: Error) => ({
+        outcome: "rejected" as const,
+        reason: error.message,
+      }));
+      if (result.outcome !== "rejected" || gen !== line.generation) return;
+      // Refused: no turn comes of it, so the line rests as after any turn.
+      this.deps.log?.(`line ${task.id}: nudge refused (${result.reason ?? "no reason"}); resting`);
     }
     await this.rest(line);
   }
@@ -494,7 +650,59 @@ export class Lines {
     line.watch = undefined;
   }
 
+  private clearRetry(line: Line): void {
+    clearTimeout(line.retryTimer);
+    line.retryTimer = undefined;
+  }
+
+  private shouldRetryTransient(failure: Failure | undefined, reason: string): boolean {
+    if (failure && LINE_NON_RETRYABLE.has(failure)) return false;
+    if (failure === "overloaded" || failure === "rate_limited" || failure === "provider") return true;
+    return isTransientErrorReason(reason);
+  }
+
+  private tryTransientRetry(line: Line, task: Task, failure: Failure | undefined, reason: string): boolean {
+    if (this.stopping || this.deps.paused(task.agentId)) return false;
+    if (!this.shouldRetryTransient(failure, reason)) return false;
+    const schedule = this.deps.transientRetryMs ?? LINE_TRANSIENT_RETRY_MS;
+    const now = Date.now();
+    line.retryAtStamps = line.retryAtStamps.filter((t) => now - t <= LINE_RETRY_WINDOW_MS);
+    const attempt = line.retryAtStamps.length;
+    if (attempt >= schedule.length) return false;
+    const delayMs = schedule[attempt] as number;
+    line.retryAtStamps.push(now);
+    const tryNum = attempt + 1;
+    this.deps.log?.(
+      `line ${task.id}: transient failure (${reason.slice(0, 160)}); retrying in ${Math.round(delayMs / 1000)}s (attempt ${tryNum}/${schedule.length})`,
+    );
+    const savedSteered: string[] = [];
+    for (const [id, input] of line.steered) {
+      if (this.deps.store.message(id)?.state === "delivered") savedSteered.push(input);
+    }
+    this.clearRetry(line);
+    void this.letGo(line, false).then((gen) => {
+      if (this.stopping || line.generation !== gen) return;
+      const latest = this.deps.store.taskById(task.id);
+      if (!latest || latest.lineState === "ended" || this.deps.paused(task.agentId)) return;
+      this.deps.store.updateLine(task.id, { lineState: "queued", lineError: null });
+      line.retryTimer = setTimeout(() => {
+        line.retryTimer = undefined;
+        if (this.stopping || line.generation !== gen) return;
+        const current = this.deps.store.taskById(task.id);
+        if (!current || current.lineState === "ended" || this.deps.paused(task.agentId)) return;
+        line.pending.unshift(
+          `[mingle] 上游接口/网络发生瞬时异常（${reason.slice(0, 160)}），已退避等待并自动续跑（第 ${tryNum}/${schedule.length} 次），请从中断处继续完成任务。`,
+          ...savedSteered,
+        );
+        this.schedule(task.agentId);
+      }, delayMs);
+      line.retryTimer.unref?.();
+    });
+    return true;
+  }
+
   private failed(line: Line, task: Task, why: string): void {
+    this.clearRetry(line);
     this.deps.log?.(`line ${task.id}: ${why}`);
     this.deps.store.updateLine(task.id, { lineState: "error", lineError: why.slice(0, 300) });
     this.deps.onSettled?.(task.id, "failed");
@@ -509,8 +717,10 @@ export class Lines {
     const gen = ++line.generation;
     line.active = false;
     line.turning = false;
+    line.live = undefined;
     line.steered.clear();
     this.unwatch(line);
+    this.clearRetry(line);
     const session = line.session;
     line.session = undefined;
     if (!session) return gen;

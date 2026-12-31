@@ -19,10 +19,10 @@ M3 进行中，进度见 `docs/spec.md` 11.1–11.3。已实现：存储、Agent
 - `src/core/mingle.ts`：整个进程的装配，收消息（inbox）、连接管理、提醒触发
 - `src/core/runtime.ts`：每个 Agent 的会话与消息投递，`docs/spec.md` 4.1–4.3 的实现
 - `src/core/outbox.ts`：所有对外发送
-- `src/core/lines.ts`：同时做几件事（`docs/spec.md` 4.13）：每件事一个会话、最多 3 条、排队与恢复
+- `src/core/lines.ts`：同时做几件事（`docs/spec.md` 4.13）：每件事一个会话、按 Agent 的上限（默认 32 条）排队与恢复
 - `src/core/inbound.ts`：入站消息状态机，所有状态写入经 `Store.moveInbound`（`docs/spec.md` 4.10）
 - `src/api/server.ts`：本地 HTTP API，`/v1/agent/*` 给 CLI，`/v1/admin/*` 给 owner
-- `src/cli/main.ts`：`mingle` 命令；`src/cli/manual.md` 是注入给 harness 的指南
+- `src/cli/main.ts`：`mingle` 命令；`src/cli/manage.ts` 是设置与管理类命令，`src/cli/help.ts` 是分组帮助；`src/cli/manual.md` 是注入给 harness 的指南
 - `src/harness/harness.ts`：唯一引用 OAR 的地方
 - `src/channels/`：`channel.ts` 是适配器接口，每个平台一个目录
 - `web/`：控制台，React + Vite + Tailwind。视觉只用 `web/src/styles.css` 里来自 `DESIGN.md` 的 token；文案只走 `web/src/i18n.ts`，中英文两份都要加
@@ -32,7 +32,7 @@ M3 进行中，进度见 `docs/spec.md` 11.1–11.3。已实现：存储、Agent
 
 ## 不可违背的产品约束
 
-1. **没有服务端。** 不引入任何云端组件、账号、遥测或对外上报。本地 HTTP 服务只监听 `127.0.0.1`。
+1. **没有服务端。** 不引入任何云端组件、账号或对外上报，聊天不经过任何 Mingle 服务器。唯一例外是维护者批准的匿名活跃心跳（`docs/spec.md` 9.6）：每天最多一次、只有五个公开字段、不含 IP 和任何个人数据、界面亮出原样 JSON、随时可关；不得往里加字段或另加别的上报。本地 HTTP 服务只监听 `127.0.0.1`。
 2. **Agent 是一等对象。** 不向 IM 用户暴露 harness 会话，不加 `/new`、`/switch` 这类会话命令。
 3. **优先官方机器人通道；个人账号只在本机。** 平台有能用的机器人通道就用它。没有时可以在本机用个人账号接入，不使用云端桥接。不为个人账号另造权限和审批，体验与机器人通道一致；只开放能在真机上验证的形态。见 `docs/spec.md` 6.6。
 4. **不自己实现 agent 循环。** 模型调用和工具执行交给 harness，通过 OAR 接入。
@@ -71,6 +71,7 @@ docs/           文档
 - **平台 SDK 只在对应的 `src/channels/<平台>/` 内被引用。** 核心层只认 `Channel` 接口和语义类型，不出现平台名称的分支判断。
 - **Agent 对 IM 的一切输出都经过 `mingle` CLI 和本地 API。** 不要在别处直接调用适配器发消息，权限检查集中在 API 层。
 - **`mingle` CLI 保持小而稳定。** 新增命令先在 `docs/spec.md` 第 5 节定义。操作指南和注入给 harness 的提示词必须由同一份源生成。
+- **控制台能做的，CLI 也要能做；人能对 Agent 做的，Agent 在会话里也能做（docs/spec.md 5.3「设置与管理」，维护者批准）。** Mingle 更多是给 Agent 用的。给控制台加功能时同步加 `mingle` 命令和测试。Agent 自身的设置（头像、名字、角色、大脑、模型、思考强度、整理开关、准入、同时几条线、所在聊天的设置、需要处理的消息、自己的任务、环境变量）走 `/v1/agent/me/*`，新路径要加进 `src/api/server.ts` 的 `SELF_ROUTES` 白名单；不属于某个 Agent 的查看和自检（大脑目录、模型、额度、自己的连接重连、心跳开关）走 `/v1/agent/owner/*` 的 `OWNER_ROUTES` 白名单。环境变量只能写、删，不加任何读明文值的接口。安装 / 登录大脑、增删连接、Agent 生命周期（暂停、重置、删除）、SSH 主机和代理只走 `/v1/admin/*`。完整参数写进 `src/cli/help.ts` 对应组的 `--help`，`src/cli/manual.md` 只列能力和组名，不写参数。
 - **Agent 主目录只约定 `ROLE.md`、`MEMORY.md`、`notes/`。** 不要让 Mingle 往里写别的文件。
 - **系统相关代码只在 `src/platform/`。** 核心保持可在 Linux 上无界面运行。
 - **渠道能力按机器人实例判断。** 新增呈现能力时同时写明不支持时的降级行为。
@@ -93,8 +94,15 @@ docs/           文档
 - 目前直接提交到 `main`。提交前 `pnpm check` 必须通过。
 - 提交信息用英文，祈使句，说明做了什么和原因。
 - `README.md` 和 `README_CN.md` 内容保持一致，改一份就同步另一份。
+- 官网（`site/`）与 README 不承诺"无遥测"，也不主动写遥测说明，只陈述本机运行、无账号、聊天不经过 Mingle 服务器；匿名活跃统计的开关与原样内容只在应用内"设置 → 关于"展示。
 - 设计文档用中文；代码、标识符、注释、提交信息、CLI 输出、`src/cli/manual.md`、`README.md` 用英文。
 - 提交前确认不包含任何凭据、token 或个人数据。
+
+## 社区贡献致谢
+
+- 合并外部 PR 时保留原作者的 Git author 署名；需要改写或压缩提交时，用 `Co-authored-by: Name <email>` 把原作者留下，不要抹掉。
+- 合入外部 PR，或修复、采纳了外部有效 issue（给出了复现、定位线索，或直接推动了这项改动）时，在 `CHANGELOG.md` 对应条目末尾写 `(#编号, thanks @handle)`；issue 报告者和 PR 作者都有时写 `(#issue, #pr, thanks @a, @b)`。维护者本人、bot、撤回或没有有效信息的 issue 不写。
+- 首次出现的贡献者同时加进 `README.md` 与 `README_CN.md` 的 Acknowledgments / 致谢名单，按字母序。
 
 ## 命令
 

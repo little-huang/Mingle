@@ -51,7 +51,7 @@ describe("steering a follow-up into the running turn", () => {
     r.channel.receive({ text: "make it Saturday, not Sunday", addressedToBot: false });
     await until(() => steeredHeard(r).length === 1, 5_000);
     const steered = steeredHeard(r)[0] ?? "";
-    expect(steered).toMatch(/^\[mingle\] Heard in c\w+: 1 message\. You are in a conversation here with Zhang San/);
+    expect(steered).toMatch(/^\[mingle\] Heard in c\w+ \(1 message; in conversation with Zhang San\)\n/);
     expect(steered).toContain("make it Saturday, not Sunday");
     // Read in time: the turn ran on long after it, so it is not handed over again.
     await sleep(1_500);
@@ -91,7 +91,7 @@ describe("steering a follow-up into the running turn", () => {
     await until(() => r.channel.sent.length === 1);
     r.channel.receive({ text: "make it Saturday, not Sunday", addressedToBot: false });
     await until(() => r.turns.length === 2, 5_000);
-    expect(r.turns[1]?.input).toMatch(/^\[mingle\] Heard in c\w+: 1 message\. You are in a conversation here/);
+    expect(r.turns[1]?.input).toMatch(/^\[mingle\] Heard in c\w+ \(1 message; in conversation with /);
     expect(r.turns[1]?.input).toContain("make it Saturday, not Sunday");
     expect(lines.some((l) => / heard c\w+ steer: the turn ended .*, handing it over again$/.test(l))).toBe(true);
     // Handed over again as a fast stretch, which is settled as usual: no third time.

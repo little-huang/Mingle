@@ -188,6 +188,8 @@ export function telegramChannel(options: TelegramOptions = {}): Channel {
       const stop = new AbortController();
       let offset = 0;
 
+      // Who each @username is, as learnt from what people said: a plain @mention carries no user ID.
+      const usernames = new Map<string, string>();
       const poll = async () => {
         let failures = 0;
         while (!stop.signal.aborted) {
@@ -203,10 +205,10 @@ export function telegramChannel(options: TelegramOptions = {}): Channel {
             for (const update of updates) {
               offset = update.update_id + 1;
               if (update.message) {
-                const inbound = toInbound(update.message, me);
+                const inbound = toInbound(update.message, me, usernames);
                 if (inbound) events.onMessage(inbound);
               } else if (update.edited_message) {
-                const inbound = toInbound(update.edited_message, me);
+                const inbound = toInbound(update.edited_message, me, usernames);
                 if (inbound) events.onMessage({ ...inbound, edited: true });
               } else if (update.my_chat_member) {
                 const status = update.my_chat_member.new_chat_member.status;
@@ -344,6 +346,7 @@ export function telegramChannel(options: TelegramOptions = {}): Channel {
             });
           let last = plain(options.initial);
           return {
+            platformId: String(placeholder.message_id),
             update: async (markdown) => {
               const text = plain(markdown);
               if (text === last) return;
@@ -426,12 +429,37 @@ function parseChat(platformId: string): { chatId: number; threadId?: number } {
   return thread ? { chatId: Number(chat), threadId: Number(thread) } : { chatId: Number(chat) };
 }
 
-/** Map a Telegram message to Mingle's inbound shape. Exported for tests. */
-export function toInbound(message: TgMessage, me: TgUser): InboundMessage | undefined {
+/**
+ * Map a Telegram message to Mingle's inbound shape. `usernames` (lowercase @username to user ID) is
+ * learnt from every sender seen and resolves plain @mentions, which carry no ID. Exported for tests.
+ */
+export function toInbound(
+  message: TgMessage,
+  me: TgUser,
+  usernames: Map<string, string> = new Map(),
+): InboundMessage | undefined {
   if (!message.from || message.chat.type === "channel") return undefined;
   const raw = message.text ?? message.caption ?? "";
   const entities = message.entities ?? message.caption_entities ?? [];
   const username = me.username?.toLowerCase();
+  for (const user of [message.from, message.reply_to_message?.from]) {
+    if (user?.username) usernames.set(user.username.toLowerCase(), String(user.id));
+  }
+  // Everyone else the text @-mentions: by ID (`text_mention`, people without a username), or by a
+  // username Mingle has seen speak. Others are left out: a name without an ID names nobody here.
+  const mentions: { id: string; name: string; isBot: boolean }[] = [];
+  for (const e of entities) {
+    const slice = raw.slice(e.offset, e.offset + e.length);
+    const user =
+      e.type === "text_mention" && e.user
+        ? { id: String(e.user.id), name: displayName(e.user), isBot: e.user.is_bot }
+        : e.type === "mention" && slice.toLowerCase() !== `@${username}`
+          ? ((id) => (id ? { id, name: slice.slice(1), isBot: false } : undefined))(
+              usernames.get(slice.slice(1).toLowerCase()),
+            )
+          : undefined;
+    if (user && user.id !== String(me.id) && !mentions.some((m) => m.id === user.id)) mentions.push(user);
+  }
 
   let mentioned = false;
   let text = raw;
@@ -485,10 +513,14 @@ export function toInbound(message: TgMessage, me: TgUser): InboundMessage | unde
     text,
     attachments,
     ...(message.reply_to_message && !isTopicRoot(message)
-      ? { replyTo: String(message.reply_to_message.message_id) }
+      ? {
+          replyTo: String(message.reply_to_message.message_id),
+          ...(message.reply_to_message.from ? { replyToSender: String(message.reply_to_message.from.id) } : {}),
+        }
       : {}),
     addressedToBot: chat.kind === "dm" || mentioned || repliedToMe,
     mentioned,
+    ...(mentions.length ? { mentions } : {}),
     sentAt: message.date * 1000,
   };
 }

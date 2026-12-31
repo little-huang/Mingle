@@ -431,6 +431,7 @@ export function slackChannel(options: SlackOptions = {}): Channel {
           let last = live.initial;
           const edit = (markdown: string) => call("chat.update", { channel, ts, ...content(markdown) });
           return {
+            platformId: ts,
             update: async (markdown) => {
               if (markdown === last) return;
               last = markdown;

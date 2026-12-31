@@ -1,7 +1,7 @@
 /**
  * The prompt the owner gives an agent with a shell on this computer (Claude Code, Codex) so it finds
  * out why a Mingle agent misbehaves and reports it to the maintainers as a GitHub issue
- * (docs/spec.md 4.11). Mingle itself sends nothing anywhere: the owner's own agent files the issue,
+ * (docs/spec.md 4.11). Mingle itself sends none of it anywhere: the owner's own agent files the issue,
  * after the owner has read it. English: it is for a model, which talks to the owner in their language.
  */
 

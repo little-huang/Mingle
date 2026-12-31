@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Failure, failureOf, type Harness, type HarnessSession } from "../harness/harness.ts";
+import {
+  type Failure,
+  failureOf,
+  type Harness,
+  type HarnessSession,
+  isTransientErrorReason,
+} from "../harness/harness.ts";
 import { type Agent, type AgentStatus, contactName, type Store } from "../store/store.ts";
 import {
   type Action,
@@ -13,8 +19,10 @@ import {
   isCold,
   RECENT_ACTIONS,
 } from "./cold.ts";
-import { formatHandoff, renderMessage } from "./format.ts";
+import { chatNoteLine, formatHandoff, renderMessage } from "./format.ts";
 import { MEMORY_LIMIT, memoryHint, memoryHintDue, memorySize, readRole, tidyDue, tidyText } from "./home.ts";
+import { redact } from "./lines.ts";
+import { type ToolSubject, toolSubject } from "./live.ts";
 import { renderManual } from "./manual.ts";
 
 export interface RuntimeDeps {
@@ -30,8 +38,13 @@ export interface RuntimeDeps {
    * Undefined when it has none, so opening then takes no extra turn of the event loop.
    */
   readonly agentEnv?: () => Promise<Readonly<Record<string, string>>> | undefined;
-  /** Progress inside a turn, for live replies. */
-  readonly onActivity?: (kind: "thinking" | "tool", detail?: string) => void;
+  /**
+   * Progress inside a turn, for live replies: a tool call's name and what it works on, with the
+   * session's secrets already taken out.
+   */
+  readonly onActivity?: (kind: "thinking" | "tool", detail?: string, subject?: ToolSubject) => void;
+  /** A tool call got its input late (`input`) or finished (`end`), for live replies. */
+  readonly onStep?: (phase: "input" | "end", tool: string, subject?: ToolSubject) => void;
   /** Messages that will not be answered: given up on after the nudge, or lost to a failed turn. */
   readonly onSettled?: (
     messageIds: readonly string[],
@@ -87,6 +100,7 @@ export interface RuntimeDeps {
 /** Why messages were lost to a failure: its class and, for quota, when the limit resets. */
 export interface FailureInfo {
   readonly failure: Failure;
+  readonly reason?: string;
   readonly resetsAt?: number;
   /** For messages left waiting: when Mingle delivers them again. */
   readonly retryAt?: number;
@@ -94,6 +108,11 @@ export interface FailureInfo {
 
 /** Waits between tries for a busy or rate-limited provider; after the last, the message fails. */
 export const BUSY_RETRY_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
+/**
+ * Progressive waits for transient upstream proxy/location/network glitches (6 retries across ~33m:
+ * 15s -> 45s -> 2m -> 5m -> 10m -> 15m). Used when failure reason matches transient network/location errors.
+ */
+export const TRANSIENT_RETRY_MS: readonly number[] = [15_000, 45_000, 120_000, 300_000, 600_000, 900_000];
 /** A usage limit is waited out at most this long at a time, then tried again (and waited again). */
 export const QUOTA_WAIT_MS = 3_600_000;
 /** A little past the reported reset, so the first try after it is not refused again. */
@@ -109,6 +128,12 @@ const EMPTY_TURN_WAIT_MS = 10 * 60_000;
 export const STALL_MS = 20 * 60_000;
 /** How often a silent turn nobody waits on is checked again. */
 const STALL_RECHECK_MS = 60_000;
+/**
+ * How the first turn on a new model fails when the resumed conversation does not suit it: blocks
+ * only the old model understands (another vendor's thinking signatures), or a smaller window.
+ */
+const TRIAL_FAILURES: ReadonlySet<Failure> = new Set(["invalid_request", "model_refused", "input_too_large"]);
+
 /** After stopping a stuck turn, how long the harness has to end it before its process is replaced. */
 const STALL_GRACE_MS = 30_000;
 
@@ -128,7 +153,20 @@ const MAX_QUOTA_UNKNOWN_HOLDS = 24;
  * known reset, a rate limit, a busy or failing provider. A sign-in, payment or missing harness
  * needs a person, so those fail at once. `holds`: how many times the message already waited.
  */
+const NON_RETRYABLE_FAILURES: ReadonlySet<Failure> = new Set([
+  "auth",
+  "billing",
+  "invalid_request",
+  "input_too_large",
+  "not_installed",
+  "model_refused",
+]);
+
 export function holdUntil(why: FailureInfo, holds: number, now: number): number | undefined {
+  if (why.failure !== "quota" && !NON_RETRYABLE_FAILURES.has(why.failure) && isTransientErrorReason(why.reason)) {
+    const wait = TRANSIENT_RETRY_MS[holds];
+    return wait === undefined ? undefined : now + wait;
+  }
   switch (why.failure) {
     case "quota":
       if (why.resetsAt && why.resetsAt > now) {
@@ -157,6 +195,8 @@ export interface TextTrack {
 /** How a text input relates to a chat: the people in it whose words it carries, and whether it goes into a running turn. */
 export interface TextOptions {
   readonly track?: TextTrack;
+  /** The chat it is about: the agent's note on that chat comes with it, once a session (docs/spec.md 5.1). */
+  readonly chatId?: string;
   /** What was heard in a chat from these people: the turn it goes into is handling them there. */
   readonly about?: { readonly chatId: string; readonly people: readonly string[] };
   /**
@@ -244,6 +284,23 @@ export class AgentRuntime {
    * a fresh session (docs/spec.md 4.1, earayu/Mingle#222).
    */
   private noRoom: string | undefined;
+  /**
+   * The model changed within the same harness: the next session that opens resumes the old
+   * conversation on the new model, and its first turn is on trial (docs/spec.md 4.11).
+   */
+  private modelSwitched = false;
+  /**
+   * The harness changed and the agent had a conversation: the next session opened is its
+   * replacement, so the first input carries a built context, as when a resume fails.
+   */
+  private harnessSwitched = false;
+  /** The open session resumed the old conversation on a new model and has not finished a turn yet. */
+  private onTrial = false;
+  /**
+   * The resumed conversation failed its first turn on the new model (why): its history does not
+   * suit the new model, so the next input goes to a fresh session with a built context.
+   */
+  private unfit: string | undefined;
   /** The sign-in the open session runs on; events report under it, whatever config changes to. */
   private sessionSignIn: string;
   /** Bumped when a session is replaced or disposed: a retired session's events are dropped. */
@@ -455,7 +512,7 @@ export class AgentRuntime {
   }
 
   /**
-   * The agent's variables changed. They reach the harness when its process starts, so reopen
+   * The agent's variables or effort changed. They apply when the session opens, so reopen
    * (resuming the same conversation) now if idle, or after the current turn: never mid-work.
    */
   async refresh(): Promise<void> {
@@ -464,6 +521,17 @@ export class AgentRuntime {
       return;
     }
     await this.restart(true);
+  }
+
+  /**
+   * The owner gave the agent another brain (docs/spec.md 4.11). Call before `refresh()`: the
+   * marks apply to the next session that opens, never to the one still running a turn.
+   */
+  brainChanged(change: { harness: boolean; model: boolean; hadSession: boolean }): void {
+    if (change.harness) {
+      this.modelSwitched = false;
+      if (change.hadSession) this.harnessSwitched = true;
+    } else if (change.model) this.modelSwitched = true;
   }
 
   /**
@@ -541,7 +609,7 @@ export class AgentRuntime {
     let full: string | undefined;
     try {
       const cold = this.running ? undefined : this.coldCheck();
-      full = this.running ? undefined : this.fullCheck();
+      full = this.running ? undefined : (this.unfit ?? this.fullCheck());
       if (cold?.rebuild || full) {
         context = this.coldContext(messageIdsInBatch);
         session = await this.reopenFresh(cold?.tokens ?? this.session?.contextTokens?.() ?? null, full);
@@ -553,7 +621,7 @@ export class AgentRuntime {
     } catch (error) {
       this.coldTurn = undefined;
       // The fresh session did not open: the old one, resumed next time, is still full.
-      if (full) this.noRoom ??= full;
+      if (full && full !== this.unfit) this.noRoom ??= full;
       this.lose(batch, error);
       throw error;
     }
@@ -576,7 +644,7 @@ export class AgentRuntime {
     const messageIds = [...delivered];
     const text = batch
       .flatMap((p) => {
-        if (p.kind === "text") return [p.text];
+        if (p.kind === "text") return [`${p.chatId ? this.introduceChat(p.chatId) : ""}${p.text}`];
         if (p.kind === "nudge") return [nudgeText(p.ids)];
         if (p.kind === "handoff") {
           const handoff = this.deps.store.handoff(p.id);
@@ -698,6 +766,7 @@ export class AgentRuntime {
    */
   private async reopenFresh(tokens: number | null, full?: string): Promise<HarnessSession> {
     const old = this.session;
+    const label = full !== undefined && full === this.unfit ? "session retired" : "session full";
     // The cold session's events are ignored from here on, as on any replacement.
     this.generation++;
     this.session = undefined;
@@ -708,7 +777,7 @@ export class AgentRuntime {
     const session = await this.opening;
     this.deps.log?.(
       full
-        ? `${this.agentId}: session full (${full}): opened ${session.id} in place of ${old?.id ?? "none"}`
+        ? `${this.agentId}: ${label} (${full}): opened ${session.id} in place of ${old?.id ?? "none"}`
         : `${this.agentId}: cold start: opened ${session.id} in place of ${old?.id ?? "none"} (context ${tokens ?? "?"} tokens)`,
     );
     return session;
@@ -721,9 +790,10 @@ export class AgentRuntime {
   private lose(batch: readonly Pending[], error: unknown): void {
     if (this.disposed) return;
     this.pending.unshift(...batch.filter((p) => p.kind !== "message"));
+    const reason = error instanceof Error ? error.message : undefined;
     this.settleLost(
       batch.flatMap((p) => (p.kind === "message" ? [p.id] : [])),
-      { failure: failureOf(error) },
+      { failure: failureOf(error), ...(reason ? { reason } : {}) },
     );
   }
 
@@ -845,7 +915,7 @@ export class AgentRuntime {
     };
     const rendered = renderMessage(store, message, { unseen, ...(quoted ? { quoted } : {}) });
     if (!rendered) return "";
-    const text = `${this.introduce(message.senderId, chat.connectionId)}${rendered}`;
+    const text = `${this.introduceChat(chat.id)}${this.introduce(message.senderId, chat.connectionId)}${rendered}`;
     if (!this.retried.delete(messageId)) return text;
     // An old message coming back: the agent should know it is late, not treat it as new.
     return `[mingle] Retry: ${message.id} was not answered when it arrived (see its time). Reply to it now, and say briefly that the answer is late.\n${text}`;
@@ -873,6 +943,19 @@ export class AgentRuntime {
       lines.push(`Your note: ${short}`);
     }
     return `${lines.join("\n")}\n`;
+  }
+
+  /**
+   * The agent's note on a chat (a thread goes by its own note, else its group's), the first time
+   * that chat comes up in this session (docs/spec.md 5.1 "chat note"). Empty when there is none.
+   */
+  private introduceChat(chatId: string): string {
+    const line = chatNoteLine(this.deps.store, chatId);
+    if (!line) return "";
+    const key = `chat:${line.chat}`;
+    if (this.introduced.has(key)) return "";
+    this.introduced.add(key);
+    return `${line.text}\n`;
   }
 
   private async ensureSession(): Promise<HarnessSession> {
@@ -907,6 +990,15 @@ export class AgentRuntime {
     }
     const changed = this.sessionSignIn !== key;
     this.sessionSignIn = key;
+    // What a step shows in a chat never carries a value of the session's variables: the agent's own,
+    // the proxy (it can carry a password) and its token. Longest first, so one inside another goes whole.
+    const mine = this.deps.env();
+    const secrets = [
+      ...Object.values(this.deps.baseEnv?.() ?? {}),
+      ...Object.values(own),
+      mine.MINGLE_TOKEN ?? "",
+    ].sort((x, y) => y.length - x.length);
+    const subject = (input?: string) => (input ? toolSubject(input, (text) => redact(text, secrets)) : undefined);
     this.deps.onSession(key, changed);
     const envNames = Object.keys(own);
     const guide = this.renderCurrentGuide(agent, envNames);
@@ -914,6 +1006,7 @@ export class AgentRuntime {
       {
         harness: agent.harness,
         model: agent.model,
+        effort: agent.effort,
         cwd: this.deps.homeDir,
         resume: fresh ? null : agent.sessionId,
         appendSystemPrompt: guide.manual,
@@ -947,6 +1040,12 @@ export class AgentRuntime {
             // The context has no room left for any input: the next one gets a fresh session.
             if (failure === "input_too_large")
               this.noRoom ??= `input too large${outcome.reason ? `: ${outcome.reason}` : ""}`;
+            // The first turn on a new model refused the old conversation: never resume it again.
+            if (this.onTrial && TRIAL_FAILURES.has(failure)) {
+              this.onTrial = false;
+              this.unfit = `history unfit for the new model: ${failure}${outcome.reason ? `: ${outcome.reason}` : ""}`;
+              this.deps.log?.(`${this.agentId}: ${this.unfit}; the next input opens a fresh session`);
+            }
             if (failure === "runtime_exited") {
               // The child process is gone: drop the dead handle so the next turn opens a fresh one.
               this.generation++;
@@ -957,12 +1056,19 @@ export class AgentRuntime {
             }
             this.setStatus("error", outcome.reason ?? "the turn failed", failure);
             // The agent did not get to answer: say so now rather than nudge it into the same failure.
-            this.settleAwaiting({ failure, ...(outcome.resetsAt ? { resetsAt: outcome.resetsAt } : {}) });
+            this.settleAwaiting({
+              failure,
+              ...(outcome.reason ? { reason: outcome.reason } : {}),
+              ...(outcome.resetsAt ? { resetsAt: outcome.resetsAt } : {}),
+            });
           } else {
             this.setStatus("idle");
           }
           // The sign-in answered: any usage-limit wait on it is over, for every agent sharing it.
-          if (outcome.kind === "completed") this.deps.onTurnCompleted?.(key, this.turnRevision);
+          if (outcome.kind === "completed") {
+            this.onTrial = false;
+            this.deps.onTurnCompleted?.(key, this.turnRevision);
+          }
           this.turnRevision = undefined;
           if (outcome.kind === "completed" && outcome.empty) this.afterEmptyTurn();
           else {
@@ -971,14 +1077,19 @@ export class AgentRuntime {
             this.afterTurn(outcome.kind === "completed");
           }
         },
-        onActivity: (kind, detail) => {
+        onActivity: (kind, detail, input) => {
           if (this.disposed || gen !== this.generation) return;
           this.lastProgress = this.now();
           this.setStatus(kind === "tool" ? "working" : "thinking", detail ?? null);
-          this.deps.onActivity?.(kind, detail);
+          this.deps.onActivity?.(kind, detail, subject(input));
+        },
+        onToolInput: (tool, input) => {
+          if (this.disposed || gen !== this.generation) return;
+          this.deps.onStep?.("input", tool, subject(input));
         },
         onAction: (tool, input) => {
           if (this.disposed || gen !== this.generation) return;
+          this.deps.onStep?.("end", tool, subject(input));
           this.lastProgress = this.now();
           this.actions.push({ at: this.now(), text: describeAction(tool, input) });
           if (this.actions.length > RECENT_ACTIONS) this.actions.splice(0, this.actions.length - RECENT_ACTIONS);
@@ -1016,7 +1127,13 @@ export class AgentRuntime {
       await session.dispose();
       throw new Error("agent runtime disposed");
     }
-    if (agent.sessionId && !session.resumed && !fresh) {
+    const harnessSwitched = this.harnessSwitched;
+    this.harnessSwitched = false;
+    if (harnessSwitched && !fresh) {
+      // A new harness cannot resume the old one's conversation: carry it over as a built context.
+      this.replaced = true;
+      this.deps.log?.(`${this.agentId}: harness changed; opened ${session.id} with a built context`);
+    } else if (agent.sessionId && !session.resumed && !fresh) {
       this.replaced = true;
       this.deps.log?.(`${this.agentId}: session ${agent.sessionId} could not be resumed; opened ${session.id}`);
     } else {
@@ -1027,11 +1144,15 @@ export class AgentRuntime {
     if (!session.resumed) {
       this.introduced.clear();
       this.noRoom = undefined;
+      this.unfit = undefined;
       this.saveGuideHash(guide.hash);
     } else {
       // A resumed session keeps the guide it originally opened with; compare against the last delivered hash.
       this.deliveredGuideHash = this.readSavedGuideHash();
     }
+    // A resumed conversation on a new model is on trial until its first turn completes.
+    this.onTrial = this.modelSwitched && session.resumed;
+    this.modelSwitched = false;
     if (fresh) this.deps.store.replaceSession(this.agentId, session.id);
     else this.deps.store.setSessionId(this.agentId, session.id);
     this.session = session;

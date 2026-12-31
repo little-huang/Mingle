@@ -1,5 +1,13 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { type AgentView, api, type BrainStatus, type ProxyMode, type ProxyView, type SshHost } from "./api.ts";
+import {
+  type AgentView,
+  api,
+  type BrainStatus,
+  type ProxyMode,
+  type ProxyView,
+  type SshHost,
+  type TelemetryView,
+} from "./api.ts";
 import { BrainList } from "./Brains.tsx";
 import { remember, useCached } from "./cache.ts";
 import { errorText, type LocalePreference, type MessageKey, useI18n } from "./i18n.ts";
@@ -98,11 +106,86 @@ export function SettingsPage({
                   <span className="text-small text-ink2">{t("settings.privacyBody")}</span>
                 </span>
               </GroupRow>
+              <TelemetryRows />
             </Group>
           </Section>
           <RemoteHostsSection version={version} agents={agents} onChanged={onChanged} />
         </div>
       </div>
+    </>
+  );
+}
+
+/**
+ * The anonymous daily usage ping (docs/spec.md 9.6): the switch, and the exact JSON this
+ * computer sends, so nobody has to take the description on trust.
+ */
+function TelemetryRows() {
+  const { t } = useI18n();
+  const { value: cached } = useCached<TelemetryView>("telemetry", api.telemetry);
+  const [latest, setLatest] = useState<TelemetryView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const view = latest ?? cached;
+  if (!view) return null;
+  const envName =
+    view.blockedBy === "do_not_track"
+      ? "DO_NOT_TRACK"
+      : view.blockedBy === "mingle_telemetry"
+        ? "MINGLE_TELEMETRY"
+        : null;
+  const note = envName
+    ? t("settings.telemetryEnv", { name: envName })
+    : view.blockedBy === "test"
+      ? t("settings.telemetryTest")
+      : null;
+  const toggle = async (on: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      setLatest(remember("telemetry", await api.setTelemetry(on)));
+    } catch (e) {
+      setError(errorText(t, e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <GroupRow>
+        <label className={`flex min-w-0 flex-1 items-center gap-3 ${envName ? "" : "cursor-pointer"}`}>
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span>{t("settings.telemetry")}</span>
+            <span className="text-small text-ink2">{t("settings.telemetryHint")}</span>
+            {note ? <span className="text-small text-ink3">{note}</span> : null}
+            {error ? <span className="text-small text-red">{error}</span> : null}
+          </span>
+          <input
+            type="checkbox"
+            className="size-4 shrink-0 accent-[var(--accent-btn)]"
+            checked={envName ? false : view.enabled}
+            disabled={busy || envName !== null}
+            onChange={(e) => void toggle(e.target.checked)}
+          />
+        </label>
+      </GroupRow>
+      <GroupRow className="flex-wrap">
+        <span className="flex-1">{t("settings.telemetryPayload")}</span>
+        <button
+          type="button"
+          aria-expanded={open}
+          className="text-small font-medium text-accent hover:underline"
+          onClick={() => setOpen((o) => !o)}
+        >
+          {open ? t("settings.telemetryHide") : t("settings.telemetryShow")}
+        </button>
+        {open ? (
+          <pre className="selectable w-full overflow-x-auto rounded-control bg-bg2 p-3 font-mono text-caption whitespace-pre-wrap break-all text-ink2">
+            {`POST ${view.url}\n${JSON.stringify(view.payload, null, 2)}`}
+          </pre>
+        ) : null}
+      </GroupRow>
     </>
   );
 }

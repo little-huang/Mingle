@@ -148,7 +148,7 @@ export const copy = {
     privacy: {
       eyebrow: "No server",
       title: "There is no Mingle server.<br><span>So nothing of yours is on one.</span>",
-      lead: "Mingle isn't a service you sign up for. It's a program on your computer that links your chat apps to your own agent directly. No account, no cloud relay, no telemetry: no database of your chats for anyone to break into, and no one at Mingle who could read them.",
+      lead: "Mingle isn't a service you sign up for. It's a program on your computer that links your chat apps to your own agent directly. No account, no cloud relay: no database of your chats for anyone to break into, and no one at Mingle who could read them.",
       flow: {
         brains: "Your agent",
         brainsNote: "your own subscription",
@@ -158,7 +158,7 @@ export const copy = {
         rows: [
           ["Memory and files", "your disk"],
           ["Bot tokens", "system keychain"],
-          ["Account, telemetry", "none"],
+          ["Account, chat relay", "none"],
         ],
       },
       items: [
@@ -214,7 +214,7 @@ export const copy = {
       items: [
         [
           "Does my data go to a Mingle server?",
-          "No. There is no Mingle server, no account and no telemetry. Mingle runs locally on your computer and connects straight to each chat app and your local harness. Messages still pass through the chat app and your model provider.",
+          "No. There is no Mingle server in the path of your chats, and no account. Mingle runs locally on your computer and connects straight to each chat app and your local harness. Messages still pass through the chat app and your model provider.",
         ],
         [
           "Do I need a separate API key?",
@@ -383,7 +383,7 @@ export const copy = {
     privacy: {
       eyebrow: "没有服务器",
       title: "Mingle 没有服务器，<br><span>你的数据也就不在任何服务器上。</span>",
-      lead: "Mingle 不是一个要注册的服务，而是你电脑上的一个程序，直接把聊天软件和你自己的 Agent 连起来。没有账号、没有云端中转、没有遥测：没有一个存着你聊天记录、等着被黑客攻破的数据库，Mingle 这边也没有任何人看得到你的消息。",
+      lead: "Mingle 不是一个要注册的服务，而是你电脑上的一个程序，直接把聊天软件和你自己的 Agent 连起来。没有账号、没有云端中转：没有一个存着你聊天记录、等着被黑客攻破的数据库，Mingle 这边也没有任何人看得到你的消息。",
       flow: {
         brains: "你的 Agent",
         brainsNote: "用你自己的订阅",
@@ -393,7 +393,7 @@ export const copy = {
         rows: [
           ["记忆和文件", "你的硬盘"],
           ["机器人 token", "系统钥匙串"],
-          ["账号、遥测", "没有"],
+          ["账号、聊天中转", "没有"],
         ],
       },
       items: [
@@ -446,7 +446,7 @@ export const copy = {
       items: [
         [
           "我的数据会经过 Mingle 服务器吗？",
-          "不会。Mingle 没有服务器、没有账号、没有遥测，完全运行在你自己的电脑上，直接连接聊天软件和本机 harness。消息仍然会经过聊天软件和你的模型服务商。",
+          "不会。你的聊天不经过任何 Mingle 服务器，也没有账号，Mingle 完全运行在你自己的电脑上，直接连接聊天软件和本机 harness。消息仍然会经过聊天软件和你的模型服务商。",
         ],
         [
           "需要单独买 API key 吗？",

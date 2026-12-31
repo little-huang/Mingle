@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type { ChatKind, Platform } from "../channels/channel.ts";
@@ -93,6 +94,7 @@ export interface Agent {
   avatar: string | null;
   harness: string;
   model: string | null;
+  effort: string | null;
   sessionId: string | null;
   status: AgentStatus;
   statusDetail: string | null;
@@ -104,6 +106,10 @@ export interface Agent {
   askAll: boolean;
   /** Give the agent a daily turn to tidy its memory while it is idle (docs/spec.md 4.5). */
   tidy: boolean;
+  /** How many lines it may run at the same time; more wait their turn (docs/spec.md 4.13). */
+  maxLines: number;
+  /** Quiet hours, `HH:MM-HH:MM` in local time, or null (docs/spec.md 4.6 "免打扰时段"). */
+  quietHours: string | null;
   /** Up to when the owner has seen the private chat in the console (docs/spec.md 6.9). */
   chatSeenAt: number;
   createdAt: number;
@@ -208,14 +214,48 @@ export interface Chat {
   access: Access;
   /** Groups only: the owner set it to hear every message, not only those addressed to the agent (docs/spec.md 4.2). */
   listen: boolean;
+  /** Maximum consecutive bot turns in this group and each of its threads. */
+  botTurnLimit: number;
   /** Groups only: how often what it hears reaches the agent, as the agent set it (docs/spec.md 4.2). */
   hearPace: HearPace;
   /** Groups only: how fast it keeps up with a conversation there, as the owner chose; null follows the group's size. */
   hearTier: HearTier | null;
   /** Groups only: other names that count as calling the agent there (docs/spec.md 4.2). */
   aliases: string[];
+  /** Whether the agent may open progress messages here and in this group’s threads. */
+  groupProgress: boolean;
+  /** Groups only: whether the agent handles what @-mentions the owner here, and how (docs/spec.md 4.2). */
+  standIn: StandIn;
   /** Direct chats only: the other person's ID on the platform, when known. */
   peerId: string | null;
+  /** The agent's note on this chat: house rules, what stays private (docs/spec.md 5.1 "chat note"). */
+  note: string | null;
+}
+
+/** How the agent handles a group message to its owner the owner leaves unanswered (docs/spec.md 4.2). */
+export type StandInMode = "ask" | "answer";
+
+export interface StandIn {
+  readonly on: boolean;
+  /** How long the owner has to answer it themselves first. */
+  readonly waitMs: number;
+  readonly mode: StandInMode;
+}
+
+/** A group message to the owner, waiting for them to answer it first (docs/spec.md 4.2). */
+export interface PendingStandIn {
+  messageId: string;
+  agentId: string;
+  groupId: string;
+  /** The group, or the thread in it the message was said in. */
+  chatId: string;
+  /** Platform id of who asked. */
+  askerId: string;
+  waitMs: number;
+  dueAt: number;
+  /** The owner spoke there since, but not to this: they likely missed it. */
+  missed: boolean;
+  createdAt: number;
 }
 
 export interface Attachment {
@@ -277,8 +317,31 @@ export interface Task {
   threadChat: string | null;
   /** How far the line is, in one line: the latest it said in its thread or reported with `task status`. */
   progress: string | null;
+  /**
+   * What the line waits for before it can go on, in one line (`task wait`): someone's answer to what
+   * it asked. Null while it works, and when it rests without having asked anything (paused).
+   */
+  waitingFor: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Steps kept per task (docs/spec.md 4.13 "任务详情"); older ones drop off. */
+export const TASK_ACTIONS = 30;
+/** The owner's additions kept per task. */
+export const TASK_TELLS = 20;
+
+/** One step a task's line took: the tool and what it was used on, in one line. */
+export interface TaskAction {
+  at: number;
+  tool: string;
+  detail: string;
+}
+
+/** Something the owner added to a task's work from the console. */
+export interface TaskTell {
+  at: number;
+  text: string;
 }
 
 export interface Reminder {
@@ -295,6 +358,19 @@ export interface Reminder {
   createdAt: number;
   /** A shell command Mingle runs on the rule; the reminder fires only when its output changes. */
   check: ReminderCheck | null;
+  /** Fires in a one-off session of its own, never in the main conversation (docs/spec.md 4.6). */
+  isolated: boolean;
+  /** Fires on time even during the agent's quiet hours. */
+  urgent: boolean;
+}
+
+/** A check as a new or changed reminder gets it, with the hash of its first run as the baseline. */
+export interface NewCheck {
+  command: string;
+  once: boolean;
+  match: string | null;
+  hash: string;
+  until: number | null;
 }
 
 /** The check of a reminder that fires on change (docs/spec.md 4.6). */
@@ -302,6 +378,8 @@ export interface ReminderCheck {
   command: string;
   /** Ends after the first change. */
   once: boolean;
+  /** A regular expression the changed output must match to fire (`--match`); null fires on any change. */
+  match: string | null;
   /** SHA-256 of the trimmed output it compares against; the output itself is never stored. */
   hash: string | null;
   /** Failed runs in a row; 0 after a run that worked. */
@@ -327,9 +405,142 @@ export class Store {
     this.now = now;
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    this.repairLegacyDingMigrations();
     const from = this.migrate();
+    this.ensureDingSchema();
     this.ensureLineOverrideColumns();
     if (from < 6) this.backfillContacts();
+  }
+
+  /**
+   * Mingle Ding v0.4.24-v0.4.26 shipped its own 038..041 SQL migrations before upstream Mingle
+   * added 038_agent_effort..041_telemetry. Repair any missing upstream 038..041 columns/tables
+   * idempotently when upgrading a legacy Mingle Ding DB whose PRAGMA user_version is already >= 38.
+   */
+  private repairLegacyDingMigrations(): void {
+    const current = Number((this.db.prepare("PRAGMA user_version").get() as Row).user_version);
+    if (current < 38) return;
+    if (current >= 38) {
+      const agentCols = new Set(
+        (this.db.prepare("PRAGMA table_info(agents)").all() as Row[]).map((r) => String(r.name)),
+      );
+      if (!agentCols.has("effort")) {
+        this.db.exec("ALTER TABLE agents ADD COLUMN effort TEXT");
+      }
+    }
+    if (current >= 39) {
+      const chatCols = new Set((this.db.prepare("PRAGMA table_info(chats)").all() as Row[]).map((r) => String(r.name)));
+      if (!chatCols.has("bot_turn_limit")) {
+        this.db.exec(
+          "ALTER TABLE chats ADD COLUMN bot_turn_limit INTEGER NOT NULL DEFAULT 5 CHECK (bot_turn_limit BETWEEN 1 AND 100)",
+        );
+      }
+      if (current >= 40 && !chatCols.has("group_progress")) {
+        this.db.exec("ALTER TABLE chats ADD COLUMN group_progress INTEGER NOT NULL DEFAULT 1");
+      }
+    }
+    if (current >= 41) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS telemetry (
+          id         INTEGER PRIMARY KEY CHECK (id = 1),
+          secret     TEXT NOT NULL,
+          enabled    INTEGER NOT NULL DEFAULT 1,
+          last_day   TEXT,
+          updated_at INTEGER NOT NULL
+        ) STRICT;
+      `);
+    }
+  }
+
+  /** Idempotent Mingle Ding tables/columns kept outside numbered upstream SQL migrations. */
+  private ensureDingSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_ding_config (
+        agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+        config_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS chat_outbound_policy (
+        chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK (mode IN ('auto', 'draft', 'nosend', 'exclude')),
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS blocked_send_contacts (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        platform_id TEXT,
+        name TEXT NOT NULL,
+        aliases_json TEXT NOT NULL DEFAULT '[]',
+        reason TEXT,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_blocked_send_agent ON blocked_send_contacts(agent_id);
+
+      CREATE TABLE IF NOT EXISTS outbound_drafts (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        reply_to TEXT,
+        body TEXT NOT NULL,
+        files_json TEXT NOT NULL DEFAULT '[]',
+        line_task_id TEXT,
+        in_thread_json TEXT,
+        in_chat INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'discarded')),
+        sent_message_id TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_outbound_drafts_agent_status ON outbound_drafts(agent_id, status, created_at);
+
+      CREATE TABLE IF NOT EXISTS reply_watches (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        target_platform_id TEXT,
+        target_name TEXT,
+        sent_message_id TEXT,
+        summary TEXT NOT NULL,
+        urgency TEXT NOT NULL CHECK (urgency IN ('off', 'urgent', 'normal', 'low')),
+        ack_completes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('watching', 'replied', 'chased_max', 'completed', 'cancelled')),
+        chase_count INTEGER NOT NULL DEFAULT 0,
+        max_chases INTEGER NOT NULL DEFAULT 2,
+        last_activity_at INTEGER NOT NULL,
+        next_check_at INTEGER NOT NULL,
+        backoff_index INTEGER NOT NULL DEFAULT 0,
+        items_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_reply_watches_agent_status ON reply_watches(agent_id, status, next_check_at);
+
+      CREATE TABLE IF NOT EXISTS ding_patrol_seen (
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        source TEXT NOT NULL CHECK (source IN ('minutes', 'todo')),
+        item_id TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, source, item_id)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS ding_watchdog_nudges (
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        nudge_key TEXT NOT NULL,
+        nudged_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, nudge_key)
+      ) STRICT;
+    `);
+    const rwCols = new Set(
+      (this.db.prepare("PRAGMA table_info(reply_watches)").all() as Row[]).map((r) => String(r.name)),
+    );
+    if (!rwCols.has("items_json")) {
+      this.db.exec("ALTER TABLE reply_watches ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'");
+    }
   }
 
   /** Idempotent per-line override columns added without colliding with upstream migrations. */
@@ -411,14 +622,20 @@ export class Store {
 
   // ------------------------------------------------------------------ agents
 
-  createAgent(input: { name: string; slug: string; harness: string; model?: string | null }): Agent {
+  createAgent(input: {
+    name: string;
+    slug: string;
+    harness: string;
+    model?: string | null;
+    effort?: string | null;
+  }): Agent {
     const id = this.mint("agents", "a", 6);
     const t = this.now();
     this.db
       .prepare(
-        "INSERT INTO agents (id, slug, name, harness, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agents (id, slug, name, harness, model, effort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(id, input.slug, input.name, input.harness, input.model ?? null, t, t);
+      .run(id, input.slug, input.name, input.harness, input.model ?? null, input.effort ?? null, t, t);
     return this.agent(id) as Agent;
   }
 
@@ -489,16 +706,29 @@ export class Store {
     );
   }
 
-  updateAgent(id: string, patch: { name?: string; harness?: string; model?: string | null }): void {
+  updateAgent(id: string, patch: Partial<Pick<Agent, "name" | "harness" | "model" | "effort">>): void {
     const sets: string[] = [];
     const values: (string | null)[] = [];
     for (const [column, value] of Object.entries(patch)) {
-      if (value === undefined || !["name", "harness", "model"].includes(column)) continue;
+      if (value === undefined || !["name", "harness", "model", "effort"].includes(column)) continue;
       sets.push(`${column} = ?`);
       values.push(value);
     }
     if (!sets.length) return;
     this.db.prepare(`UPDATE agents SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`).run(...values, this.now(), id);
+  }
+
+  setQuietHours(id: string, window: string | null): void {
+    this.db.prepare("UPDATE agents SET quiet_hours = ?, updated_at = ? WHERE id = ?").run(window, this.now(), id);
+  }
+
+  setMaxLines(id: string, max: number): void {
+    this.db.prepare("UPDATE agents SET max_lines = ?, updated_at = ? WHERE id = ?").run(max, this.now(), id);
+  }
+
+  /** The agent's note on a chat; null removes it. */
+  setChatNote(id: string, note: string | null): void {
+    this.db.prepare("UPDATE chats SET note = ?, updated_at = ? WHERE id = ?").run(note, this.now(), id);
   }
 
   setAskAll(id: string, on: boolean): void {
@@ -904,8 +1134,101 @@ export class Store {
     this.db.prepare("UPDATE chats SET listen = ?, updated_at = ? WHERE id = ?").run(listen ? 1 : 0, this.now(), id);
   }
 
+  setBotTurnLimit(id: string, limit: number): void {
+    this.db.prepare("UPDATE chats SET bot_turn_limit = ?, updated_at = ? WHERE id = ?").run(limit, this.now(), id);
+  }
+
   setChatHearTier(id: string, tier: HearTier | null): void {
     this.db.prepare("UPDATE chats SET hear_tier = ?, updated_at = ? WHERE id = ?").run(tier, this.now(), id);
+  }
+
+  setGroupProgress(id: string, on: boolean): void {
+    this.db.prepare("UPDATE chats SET group_progress = ?, updated_at = ? WHERE id = ?").run(on ? 1 : 0, this.now(), id);
+  }
+
+  setChatStandIn(id: string, standIn: StandIn): void {
+    this.db
+      .prepare("UPDATE chats SET stand_in = ?, stand_in_wait_ms = ?, stand_in_mode = ?, updated_at = ? WHERE id = ?")
+      .run(standIn.on ? 1 : 0, standIn.waitMs, standIn.mode, this.now(), id);
+  }
+
+  // ------------------------------------------------------------- stand-ins
+
+  /** Keep a group message to the owner until `dueAt`. False when it waits already. */
+  addStandIn(s: Omit<PendingStandIn, "missed" | "createdAt">): boolean {
+    const result = this.db
+      .prepare(
+        `INSERT INTO stand_ins (message_id, agent_id, group_id, chat_id, asker_id, wait_ms, due_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+      )
+      .run(s.messageId, s.agentId, s.groupId, s.chatId, s.askerId, s.waitMs, s.dueAt, this.now());
+    return result.changes > 0;
+  }
+
+  standIn(messageId: string): PendingStandIn | undefined {
+    const row = this.db.prepare("SELECT * FROM stand_ins WHERE message_id = ?").get(messageId) as Row | undefined;
+    return row && toStandIn(row);
+  }
+
+  /** What waits in a group and its threads, oldest first. */
+  standInsIn(groupId: string): PendingStandIn[] {
+    return (this.db.prepare("SELECT * FROM stand_ins WHERE group_id = ? ORDER BY due_at").all(groupId) as Row[]).map(
+      toStandIn,
+    );
+  }
+
+  /** What is due by `now`, soonest first. */
+  dueStandIns(now: number): PendingStandIn[] {
+    return (this.db.prepare("SELECT * FROM stand_ins WHERE due_at <= ? ORDER BY due_at").all(now) as Row[]).map(
+      toStandIn,
+    );
+  }
+
+  /** When the next one is due, if any waits. */
+  nextStandInAt(): number | undefined {
+    const row = this.db.prepare("SELECT min(due_at) AS at FROM stand_ins").get() as Row;
+    return row.at == null ? undefined : Number(row.at);
+  }
+
+  markStandInMissed(messageId: string): void {
+    this.db.prepare("UPDATE stand_ins SET missed = 1 WHERE message_id = ?").run(messageId);
+  }
+
+  /** Take one off the schedule. True when it was there: whoever takes it handles it, once. */
+  takeStandIn(messageId: string): boolean {
+    return this.db.prepare("DELETE FROM stand_ins WHERE message_id = ?").run(messageId).changes > 0;
+  }
+
+  /** Drop what waits for an agent, or in a group and its threads. Returns how many. */
+  dropStandIns(of: { agentId: string } | { groupId: string }): number {
+    const result =
+      "agentId" in of
+        ? this.db.prepare("DELETE FROM stand_ins WHERE agent_id = ?").run(of.agentId)
+        : this.db.prepare("DELETE FROM stand_ins WHERE group_id = ?").run(of.groupId);
+    return Number(result.changes);
+  }
+
+  /** Everything said in a chat after a message, both ways, oldest first, at most `limit` (the newest). */
+  messagesAfter(chatId: string, message: Pick<Message, "createdAt" | "id">, limit: number): Message[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE chat_id = ? AND id <> ? AND created_at >= ?
+         AND NOT (direction = 'out' AND state NOT IN ('sent', 'uncertain'))
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(chatId, message.id, message.createdAt, limit) as Row[];
+    return rows.map(toMessage).reverse();
+  }
+
+  /** How many messages `messagesAfter` would see without its limit. */
+  countAfter(chatId: string, message: Pick<Message, "createdAt" | "id">): number {
+    const row = this.db
+      .prepare(
+        `SELECT count(*) AS n FROM messages WHERE chat_id = ? AND id <> ? AND created_at >= ?
+         AND NOT (direction = 'out' AND state NOT IN ('sent', 'uncertain'))`,
+      )
+      .get(chatId, message.id, message.createdAt) as Row;
+    return Number(row.n);
   }
 
   setChatAliases(id: string, aliases: readonly string[]): void {
@@ -1317,11 +1640,20 @@ export class Store {
     this.db.prepare("UPDATE messages SET body = ? WHERE id = ? AND direction = 'in'").run(body, id);
   }
 
+  /** The message by any of the platform's IDs for it: its own, or another one its send became. */
   messageByPlatformId(chatId: string, platformId: string): Message | undefined {
-    const row = this.db
-      .prepare("SELECT * FROM messages WHERE chat_id = ? AND platform_id = ?")
-      .get(chatId, platformId) as Row | undefined;
+    const row = (this.stmt("SELECT * FROM messages WHERE chat_id = ? AND platform_id = ?").get(chatId, platformId) ??
+      this.stmt(
+        `SELECT m.* FROM message_platform_ids p JOIN messages m ON m.id = p.message_id
+          WHERE p.platform_id = ? AND m.chat_id = ?`,
+      ).get(platformId, chatId)) as Row | undefined;
     return row && toMessage(row);
+  }
+
+  /** The other messages one send became (each file after the text): replies to them quote this one. */
+  addMessagePlatformIds(id: string, platformIds: readonly string[]): void {
+    const insert = this.stmt("INSERT OR IGNORE INTO message_platform_ids (message_id, platform_id) VALUES (?, ?)");
+    for (const platformId of platformIds) insert.run(id, platformId);
   }
 
   chatMessages(chatId: string, limit: number, before?: string, opts?: { excludeNotices?: boolean }): Message[] {
@@ -1573,7 +1905,7 @@ export class Store {
     );
     const pendingStmt = this.stmt(
       `SELECT * FROM messages WHERE chat_id = ? AND direction = 'in' AND created_at < ?
-       AND state IN ('unanswered', 'failed', 'waiting', 'held')`,
+       AND state IN ('unanswered', 'failed', 'waiting', 'held') ORDER BY created_at, rowid`,
     );
     const countStmt = this.stmt("SELECT count(*) AS n FROM messages WHERE chat_id = ? AND created_at < ?");
     const chats = new Map<string, Chat>();
@@ -1590,7 +1922,9 @@ export class Store {
       const latest = (latestStmt.all(chat.id, before, opts.messages) as Row[]).map(toMessage);
       const oldest = latest.at(-1);
       const pending = oldest ? (pendingStmt.all(chat.id, oldest.createdAt) as Row[]).map(toMessage) : [];
-      const shown = [...latest, ...pending].sort((a, b) => a.createdAt - b.createdAt);
+      // Oldest first, in insertion order: a reply written in the same millisecond as the message it
+      // answers must still come after it. Pending messages are all older than the oldest one shown.
+      const shown = [...pending, ...latest.toReversed()];
       const total = Number((countStmt.get(chat.id, before) as Row).n);
       return {
         chat,
@@ -1801,8 +2135,9 @@ export class Store {
   createLineTask(input: {
     agentId: string;
     title: string;
+    /** Null for work started for a chat rather than a message (`task run --chat`). */
     fromMessage: string | null;
-    fromChat: string | null;
+    fromChat: string;
     brief: string;
     /** The thread the work happens in from the start: the message was already in one. */
     threadChat?: string | null;
@@ -1846,6 +2181,7 @@ export class Store {
       lineError: string | null;
       threadChat: string;
       progress: string;
+      waitingFor: string | null;
     }>,
   ): void {
     const columns: Record<string, string> = {
@@ -1855,6 +2191,7 @@ export class Store {
       lineError: "line_error",
       threadChat: "thread_chat",
       progress: "progress",
+      waitingFor: "waiting_for",
     };
     const sets: string[] = [];
     const values: (string | null)[] = [];
@@ -1906,13 +2243,14 @@ export class Store {
 
   /**
    * A line still on the work for `messageId`: queued, running or waiting for more. Not one that was
-   * stopped, closed or stopped with an error (that one is started again with a new line).
+   * stopped, closed, finished or stopped with an error: for those a new `task run` starts a clean line.
+   * A finished line still wakes when someone replies to what it said, or speaks in its thread.
    */
   lineFromMessage(agentId: string, messageId: string): Task | undefined {
     const row = this.db
       .prepare(
         `SELECT * FROM tasks WHERE agent_id = ? AND from_message = ? AND line_state IN ('queued', 'running', 'idle')
-           AND status != 'closed' ORDER BY created_at DESC LIMIT 1`,
+           AND status NOT IN ('closed', 'done') ORDER BY created_at DESC LIMIT 1`,
       )
       .get(agentId, messageId) as Row | undefined;
     return row && toTask(row);
@@ -1934,9 +2272,52 @@ export class Store {
     return task && !task.threadChat ? task : undefined;
   }
 
+  /**
+   * One step of a task's line (docs/spec.md 4.13 "任务详情"): kept with the task, the latest
+   * `TASK_ACTIONS` of them, so the console still shows how the work went after it finished or Mingle
+   * restarted. Does not touch `updated_at`: that dates the task's state, not its activity.
+   */
+  addTaskAction(id: string, action: TaskAction): void {
+    const actions = [...this.taskActions(id), action].slice(-TASK_ACTIONS);
+    this.db.prepare("UPDATE tasks SET actions = ? WHERE id = ?").run(JSON.stringify(actions), id);
+  }
+
+  /** The steps a task's line took, oldest first. */
+  taskActions(id: string): TaskAction[] {
+    const row = this.db.prepare("SELECT actions FROM tasks WHERE id = ?").get(id) as Row | undefined;
+    return parseList<TaskAction>(row?.actions);
+  }
+
+  /** What the owner added to a task's work from the console, kept as its record. */
+  addTaskTell(id: string, tell: TaskTell): void {
+    const tells = [...this.taskTells(id), tell].slice(-TASK_TELLS);
+    this.db.prepare("UPDATE tasks SET owner_tells = ? WHERE id = ?").run(JSON.stringify(tells), id);
+  }
+
+  taskTells(id: string): TaskTell[] {
+    const row = this.db.prepare("SELECT owner_tells FROM tasks WHERE id = ?").get(id) as Row | undefined;
+    return parseList<TaskTell>(row?.owner_tells);
+  }
+
+  /**
+   * The messages about a task, oldest first: the one it was started from, what its line sent, and the
+   * follow-ups handed to it. Mingle's own notices are left out.
+   */
+  taskMessages(task: Task, limit = 50): Message[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (SELECT * FROM messages WHERE (line_task_id = ? OR id = ?) AND notice = 0
+           ORDER BY created_at DESC LIMIT ?) ORDER BY created_at`,
+      )
+      .all(task.id, task.fromMessage ?? "", limit) as Row[];
+    return rows.map(toMessage);
+  }
+
   setTaskStatus(agentId: string, id: string, status: TaskStatus): Task | undefined {
+    // Finished or dropped work waits for nobody (docs/spec.md 4.13).
+    const waiting = status === "done" || status === "closed" ? ", waiting_for = NULL" : "";
     this.db
-      .prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND agent_id = ?")
+      .prepare(`UPDATE tasks SET status = ?${waiting}, updated_at = ? WHERE id = ? AND agent_id = ?`)
       .run(status, this.now(), id, agentId);
     return this.task(agentId, id);
   }
@@ -1944,10 +2325,12 @@ export class Store {
   // --------------------------------------------------------------- reminders
 
   createReminder(
-    input: Omit<Reminder, "id" | "createdAt" | "lastFiredAt" | "sourceMessageId" | "check"> & {
+    input: Omit<Reminder, "id" | "createdAt" | "lastFiredAt" | "sourceMessageId" | "check" | "isolated" | "urgent"> & {
       sourceMessageId?: string | null;
       /** A reminder that fires on change, with the hash of its first run as the baseline. */
-      check?: { command: string; once: boolean; hash: string; until: number | null } | null;
+      check?: NewCheck | null;
+      isolated?: boolean;
+      urgent?: boolean;
     },
   ): Reminder {
     const id = this.mint("reminders", "r", 3);
@@ -1955,8 +2338,8 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO reminders (id, agent_id, body, rule, timezone, chat_id, source_message_id, next_fire_at, created_at,
-           check_command, check_once, check_hash, last_checked_at, check_until)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           check_command, check_once, check_hash, last_checked_at, check_until, check_match, isolated, urgent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1973,6 +2356,9 @@ export class Store {
         check?.hash ?? null,
         check ? this.now() : null,
         check?.until ?? null,
+        check?.match ?? null,
+        input.isolated ? 1 : 0,
+        input.urgent ? 1 : 0,
       );
     return this.reminder(input.agentId, id) as Reminder;
   }
@@ -2020,7 +2406,24 @@ export class Store {
    * A check ran and worked. When its output changed, the new hash becomes the baseline and the
    * reminder fired at `at`; a `once` check then ends. The output itself is never stored.
    */
-  recordCheck(id: string, at: number, result: { hash: string; fired: boolean; ended: boolean }): void {
+  recordCheck(
+    id: string,
+    at: number,
+    result: {
+      hash: string;
+      fired: boolean;
+      ended: boolean /** Not fired, but the output it saw becomes the baseline (`--match`). */;
+      moved?: boolean;
+    },
+  ): void {
+    if (!result.fired && result.moved) {
+      this.db
+        .prepare(
+          "UPDATE reminders SET check_hash = ?, check_failures = 0, check_error = NULL, last_checked_at = ? WHERE id = ?",
+        )
+        .run(result.hash, at, id);
+      return;
+    }
     if (result.fired) {
       this.db
         .prepare(
@@ -2053,6 +2456,60 @@ export class Store {
       .prepare("UPDATE reminders SET next_fire_at = ? WHERE id = ? AND agent_id = ?")
       .run(next, id, agentId).changes;
     return changed ? this.reminder(agentId, id) : undefined;
+  }
+
+  /**
+   * A reminder changed in place (`reminder edit`), keeping its ID. A new check command starts over:
+   * its own baseline, no failures carried from the old one.
+   */
+  updateReminder(
+    agentId: string,
+    id: string,
+    patch: {
+      body: string;
+      rule: string;
+      chatId: string | null;
+      sourceMessageId: string | null;
+      nextFireAt: number;
+      check: (Omit<NewCheck, "hash"> & { hash: string | null }) | null;
+      isolated: boolean;
+      urgent: boolean;
+    },
+  ): Reminder | undefined {
+    const before = this.reminder(agentId, id);
+    if (!before) return undefined;
+    const check = patch.check;
+    const fresh = check?.command !== before.check?.command;
+    this.db
+      .prepare(
+        `UPDATE reminders SET body = ?, rule = ?, chat_id = ?, source_message_id = ?, next_fire_at = ?,
+           check_command = ?, check_once = ?, check_hash = ?, check_until = ?, check_match = ?, isolated = ?, urgent = ?,
+           check_failures = CASE WHEN ? THEN 0 ELSE check_failures END,
+           check_error = CASE WHEN ? THEN NULL ELSE check_error END,
+           last_checked_at = CASE WHEN ? THEN ? ELSE last_checked_at END
+         WHERE id = ? AND agent_id = ?`,
+      )
+      .run(
+        patch.body,
+        patch.rule,
+        patch.chatId,
+        patch.sourceMessageId,
+        patch.nextFireAt,
+        check?.command ?? null,
+        check?.once ? 1 : 0,
+        check?.hash ?? null,
+        check?.until ?? null,
+        check?.match ?? null,
+        patch.isolated ? 1 : 0,
+        patch.urgent ? 1 : 0,
+        fresh ? 1 : 0,
+        fresh ? 1 : 0,
+        fresh ? 1 : 0,
+        check && fresh ? this.now() : null,
+        id,
+        agentId,
+      );
+    return this.reminder(agentId, id);
   }
 
   deleteReminder(agentId: string, id: string): boolean {
@@ -2690,6 +3147,44 @@ export class Store {
       this.now(),
     );
   }
+
+  // --------------------------------------------------------------- telemetry
+
+  /**
+   * The anonymous usage ping's local state (docs/spec.md 9.6). The secret is created once, at
+   * random, the first time it is read; it never leaves this machine, only its monthly hash does.
+   */
+  telemetry(): TelemetryState {
+    let row = this.stmt("SELECT * FROM telemetry WHERE id = 1").get() as Row | undefined;
+    if (!row) {
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO telemetry (id, secret, enabled, last_day, updated_at) VALUES (1, ?, 1, NULL, ?)",
+        )
+        .run(randomBytes(32).toString("hex"), this.now());
+      row = this.stmt("SELECT * FROM telemetry WHERE id = 1").get() as Row;
+    }
+    return { secret: String(row.secret), enabled: Number(row.enabled) === 1, lastDay: str(row.last_day) };
+  }
+
+  setTelemetryEnabled(enabled: boolean): TelemetryState {
+    this.telemetry();
+    this.stmt("UPDATE telemetry SET enabled = ?, updated_at = ? WHERE id = 1").run(enabled ? 1 : 0, this.now());
+    return this.telemetry();
+  }
+
+  /** Records the UTC day (YYYY-MM-DD) a ping was accepted, so that day sends no more. */
+  setTelemetryDay(day: string): void {
+    this.telemetry();
+    this.stmt("UPDATE telemetry SET last_day = ?, updated_at = ? WHERE id = 1").run(day, this.now());
+  }
+}
+
+/** See `Store.telemetry`. */
+export interface TelemetryState {
+  readonly secret: string;
+  readonly enabled: boolean;
+  readonly lastDay: string | null;
 }
 
 const str = (v: SQLInputValue | undefined): string | null => (v === null || v === undefined ? null : String(v));
@@ -2702,6 +3197,7 @@ function toAgent(r: Row): Agent {
     avatar: str(r.avatar),
     harness: String(r.harness),
     model: str(r.model),
+    effort: str(r.effort),
     sessionId: str(r.session_id),
     status: String(r.status) as AgentStatus,
     statusDetail: str(r.status_detail),
@@ -2709,6 +3205,8 @@ function toAgent(r: Row): Agent {
     hasReplied: Number(r.has_replied) === 1,
     askAll: Number(r.ask_all) === 1,
     tidy: Number(r.tidy) === 1,
+    maxLines: Number(r.max_lines ?? 32),
+    quietHours: str(r.quiet_hours),
     chatSeenAt: Number(r.chat_seen_at ?? 0),
     createdAt: Number(r.created_at),
   };
@@ -2775,6 +3273,17 @@ function hearPace(r: Row): HearPace {
   return { kind: "auto" };
 }
 
+/** A JSON list kept in a column; anything unreadable reads as empty. */
+function parseList<T>(raw: unknown): T[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const list: unknown = JSON.parse(raw);
+    return Array.isArray(list) ? (list as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function aliases(raw: unknown): string[] {
   if (typeof raw !== "string") return [];
   try {
@@ -2795,10 +3304,32 @@ function toChat(r: Row): Chat {
     parentId: str(r.parent_id),
     access: access(r.access),
     listen: Number(r.listen ?? 0) === 1,
+    botTurnLimit: Number(r.bot_turn_limit),
     hearPace: hearPace(r),
     hearTier: r.hear_tier === "save" || r.hear_tier === "balanced" || r.hear_tier === "fast" ? r.hear_tier : null,
+    groupProgress: Number(r.group_progress) === 1,
+    standIn: {
+      on: Number(r.stand_in ?? 0) === 1,
+      waitMs: Number(r.stand_in_wait_ms ?? 15_000),
+      mode: r.stand_in_mode === "answer" ? "answer" : "ask",
+    },
     aliases: aliases(r.aliases),
     peerId: str(r.peer_id),
+    note: str(r.note),
+  };
+}
+
+function toStandIn(r: Row): PendingStandIn {
+  return {
+    messageId: String(r.message_id),
+    agentId: String(r.agent_id),
+    groupId: String(r.group_id),
+    chatId: String(r.chat_id),
+    askerId: String(r.asker_id),
+    waitMs: Number(r.wait_ms),
+    dueAt: Number(r.due_at),
+    missed: Number(r.missed) === 1,
+    createdAt: Number(r.created_at),
   };
 }
 
@@ -2840,6 +3371,7 @@ function toTask(r: Row): Task {
     lineError: str(r.line_error),
     threadChat: str(r.thread_chat),
     progress: str(r.progress),
+    waitingFor: str(r.waiting_for),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
@@ -2862,6 +3394,7 @@ function toReminder(r: Row): Reminder {
         ? {
             command: r.check_command,
             once: Number(r.check_once) === 1,
+            match: str(r.check_match),
             hash: str(r.check_hash),
             failures: Number(r.check_failures ?? 0),
             error: str(r.check_error),
@@ -2870,6 +3403,8 @@ function toReminder(r: Row): Reminder {
             until: r.check_until === null || r.check_until === undefined ? null : Number(r.check_until),
           }
         : null,
+    isolated: Number(r.isolated ?? 0) === 1,
+    urgent: Number(r.urgent ?? 0) === 1,
   };
 }
 

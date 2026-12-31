@@ -1,5 +1,5 @@
 // The harnesses on the website's "Brains" row, in the console's order (src/harness/harness.ts ORDER).
-// Their marks in site/icons come from OAR; site/scripts/screenshots.mjs refreshes them.
+// Their marks in site/icons come from src/harness/icons.ts; site/scripts/screenshots.mjs refreshes them.
 export const harnesses = [
   ["claude", "Claude Code"],
   ["codex", "Codex"],
